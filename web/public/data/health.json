@@ -10,15 +10,19 @@
     "error": null
   },
   "calibration": {
-    "checked_at": "2026-08-16T22:17:59.781913+00:00",
-    "corrected_rows": 5,
+    "checked_at": "2026-12-27T16:37:53.939803+00:00",
+    "corrected_rows": 92,
     "pending_rows": 0,
-    "max_abs_diff_pct": 0.0,
-    "max_diff_date": "2026-08-10"
+    "max_abs_diff_pct": 0.0007,
+    "max_diff_date": "2026-10-06",
+    "status": "已校准",
+    "fred_through": "2026-12-24",
+    "supplemental_rows": 1,
+    "missing_rows": 0
   },
   "email": {
     "status": "已发送",
     "market_date": "2026-12-24"
   },
-  "checked_at": "2026-12-26T02:50:55.683872+00:00"
+  "checked_at": "2026-12-27T16:38:26.187196+00:00"
 }
