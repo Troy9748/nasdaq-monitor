@@ -4,9 +4,9 @@ import json
 import math
 import os
 import re
-import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
-from monitor import calculate_indicators
+from monitor import NEW_YORK, calculate_indicators
 
 
 START_DATE = "2015-01-01"
@@ -25,7 +25,8 @@ WEB_JSON_PATH = WEB_DATA_DIR / "sectors.json"
 WEB_ANALYSIS_PATH = WEB_DATA_DIR / "sector_analysis.json"
 WEB_CSV_PATH = WEB_DATA_DIR / CSV_PATH.name
 WEB_SERIES_DIR = WEB_DATA_DIR / "sectors"
-DOWNLOAD_STATUS: dict[str, str] = {}
+RAW_COLUMNS = ["Open", "High", "Low", "Close", "Volume", "Amount"]
+UPDATED_NOTE = "本次获取成功"
 
 CSI_URL = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
 CNI_URL = "https://hq.cnindex.com.cn/market/market/getIndexDailyDataWithDataFormat"
@@ -108,7 +109,7 @@ INDEXES = {
 }
 
 
-def request_bytes(url: str, *, data: dict | None = None, timeout: int = 60) -> bytes:
+def request_bytes(url: str, *, data: dict | None = None, timeout: int = 30) -> bytes:
     body = urllib.parse.urlencode(data).encode() if data else None
     request = urllib.request.Request(
         url,
@@ -243,7 +244,7 @@ def download_spx() -> pd.DataFrame:
             auto_adjust=False,
             progress=False,
             multi_level_index=False,
-            timeout=45,
+            timeout=25,
         )
     except Exception:
         data = pd.DataFrame()
@@ -282,6 +283,7 @@ def download_spx() -> pd.DataFrame:
             if fred.empty:
                 raise RuntimeError(f"标普500返回空数据：{yahoo_error}") from yahoo_error
             data = fred.set_index("observation_date")[["SP500"]].rename(columns={"SP500": "Close"})
+            data.attrs["source"] = "FRED（S&P 500）"
 
     data.index = pd.to_datetime(data.index).tz_localize(None).normalize()
     return data[[column for column in ("Open", "High", "Low", "Close", "Volume") if column in data]].dropna(
@@ -292,37 +294,49 @@ def download_spx() -> pd.DataFrame:
 def load_cached() -> dict[str, pd.DataFrame]:
     if not CSV_PATH.exists():
         return {}
-    data = pd.read_csv(CSV_PATH, parse_dates=["Date"])
-    frames = {}
-    for code, rows in data.groupby("Code"):
-        frame = rows.set_index("Date").drop(columns=["Code", "Name"], errors="ignore")
-        frames[str(code)] = frame
-    return frames
+    data = pd.read_csv(CSV_PATH, parse_dates=["Date"], dtype={"Code": str})
+    # 缓存含整套派生指标，只取原始行情，避免再次计算时列名冲突。
+    return {
+        code: rows.set_index("Date").reindex(columns=RAW_COLUMNS).astype(float).sort_index()
+        for code, rows in data.groupby("Code")
+    }
 
 
-def download_all() -> dict[str, pd.DataFrame]:
-    cached = load_cached()
-    result = {}
-    for code, config in INDEXES.items():
-        try:
-            if config["provider"] == "csi":
-                frame = download_csi(code, config["base_date"])
-            elif config["provider"] == "cni":
-                frame = download_cni(code, config["base_date"])
-            elif config["provider"] == "sge":
-                frame = download_sge()
-            else:
-                frame = download_spx()
-            DOWNLOAD_STATUS[code] = "official"
-            print(f"✅ {config['name']}：{frame.index[0].date()} 至 {frame.index[-1].date()}")
-        except Exception as error:
-            if code not in cached:
-                raise
-            print(f"⚠️ {config['name']} 下载失败，保留历史缓存：{error}")
-            DOWNLOAD_STATUS[code] = "cached"
-            frame = cached[code]
-        result[code] = frame
-    return result
+def download_sector(code: str, cached: pd.DataFrame | None) -> pd.DataFrame:
+    config = INDEXES[code]
+    try:
+        if config["provider"] == "csi":
+            incoming = download_csi(code, config["base_date"])
+        elif config["provider"] == "cni":
+            incoming = download_cni(code, config["base_date"])
+        elif config["provider"] == "sge":
+            incoming = download_sge()
+        else:
+            incoming = download_spx()
+        # ponytail: 提前收盘日也等到常规收盘时刻，避免把盘中价写入日线。
+        now = datetime.now(NEW_YORK if code == "SPX" else SHANGHAI)
+        close_hour = 16 if code == "SPX" else 15
+        cutoff = now.date() if now.hour >= close_hour else now.date() - timedelta(days=1)
+        fresh = incoming.loc[incoming.index <= pd.Timestamp(cutoff)].sort_index()
+        if fresh.empty or fresh.index.has_duplicates or pd.isna(fresh["Close"].iloc[-1]):
+            raise ValueError("没有完整交易日或日期重复")
+        frame = fresh.combine_first(cached) if cached is not None else fresh
+        frame = frame.reindex(columns=RAW_COLUMNS).astype(float).round(4)
+        validate_frame(code, frame)
+        if fresh.index[-1] < frame.index[-1]:
+            frame.attrs["warning"] = "上游日期落后，保留缓存收盘"
+        else:
+            frame.attrs["source"] = incoming.attrs.get("source", config["source"])
+        print(f"✅ {config['name']}：{frame.index[0].date()} 至 {frame.index[-1].date()}")
+        return frame
+    except Exception as error:
+        if cached is None:
+            raise
+        validate_frame(code, cached)
+        print(f"⚠️ {config['name']} 下载失败，保留历史缓存：{error}")
+        frame = cached.copy()
+        frame.attrs["warning"] = "下载或校验失败，沿用缓存"
+        return frame
 
 
 def prepare_frame(frame: pd.DataFrame) -> pd.DataFrame:
@@ -354,13 +368,10 @@ def prepare_frame(frame: pd.DataFrame) -> pd.DataFrame:
 def validate_frame(code: str, data: pd.DataFrame) -> None:
     if len(data) < 500:
         raise RuntimeError(f"{code} 历史数据不足，仅有 {len(data)} 行")
-    if data.index.has_duplicates or not data.index.is_monotonic_increasing:
+    if data.index.hasnans or data.index.has_duplicates or not data.index.is_monotonic_increasing:
         raise RuntimeError(f"{code} 日期无序或重复")
-    if not math.isfinite(float(data.iloc[-1]["Close"])) or data.iloc[-1]["Close"] <= 0:
-        raise RuntimeError(f"{code} 最新收盘无效")
-    age = (datetime.now(SHANGHAI).date() - data.index[-1].date()).days
-    if age > 10:
-        raise RuntimeError(f"{code} 数据已过期 {age} 天")
+    if not ((data["Close"] > 0) & (data["Close"] < math.inf)).all():
+        raise RuntimeError(f"{code} 有无效收盘值")
 
 
 def period_return(close: pd.Series, sessions: int) -> float | None:
@@ -489,13 +500,16 @@ def make_analysis_bundle(sections: dict[str, str], evidence_requests: list[dict]
 
 
 def deterministic_analysis(summaries: dict[str, dict]) -> dict:
+    latest = max(value["market_date"] for value in summaries.values())
     ranked = sorted(
-        summaries.items(), key=lambda item: item[1].get("daily_return_pct") or -999, reverse=True
+        ((code, value) for code, value in summaries.items() if value["market_date"] == latest),
+        key=lambda item: item[1]["daily_return_pct"], reverse=True,
     )
     leader, laggard = ranked[0], ranked[-1]
-    strong = [INDEXES[code]["name"] for code, value in summaries.items() if value["trend"] == "多头排列"]
+    strong = [INDEXES[code]["name"] for code, value in ranked if value["trend"] == "多头排列"]
     sections = {
-        "today": f"{INDEXES[leader[0]]['name']}领涨，{INDEXES[laggard[0]]['name']}相对落后。",
+        "today": (f"最新同日数据中，{INDEXES[leader[0]]['name']}表现最强，{INDEXES[laggard[0]]['name']}相对落后。"
+                  if len(ranked) > 1 else "最新交易日仅有单个指数更新，暂不比较强弱。"),
         "rotation": f"当前多头排列板块为{'、'.join(strong) if strong else '暂无'}。",
         "confirmation": "优先观察价格、均线和成交活跃度是否同步确认；资金方向字段仅为成交额方向估算。",
         "risks": "单日反弹且成交额低于近期均值时，不直接视为趋势确认。",
@@ -526,6 +540,7 @@ def build_ai_request(summaries: dict[str, dict]) -> tuple[str, dict, str, str]:
                 "role": "system",
                 "content": (
                     "你是审慎的跨板块市场数据分析员，只能使用给定指数数据，不得虚构新闻或资金流向。"
+                    "请注意各交易所交易日不同，明确提示缺失和滞后数据，禁止将不同日期的涨跌视为同日表现。"
                     "只返回JSON对象：sections必须包含today、rotation、confirmation、risks、next五个非空中文字符串；"
                     "evidence为3至12项数组，每项只能含code和metric，用于选择支撑结论的原始数据。"
                     f"metric只能取：{','.join(METRIC_LABELS)}。sections只写定性结论，严禁出现阿拉伯数字或百分比；所有数值只通过evidence选择，由后端挂载真实值。"
@@ -559,7 +574,7 @@ def request_ai_analysis(summaries: dict[str, dict]) -> tuple[dict, str, str | No
     )
     try:
         for attempt in range(2):
-            with urllib.request.urlopen(request, timeout=240) as response:
+            with urllib.request.urlopen(request, timeout=120) as response:
                 result = json.load(response)
             text = (result["choices"][0]["message"].get("content") or "").strip()
             if text:
@@ -572,7 +587,7 @@ def request_ai_analysis(summaries: dict[str, dict]) -> tuple[dict, str, str | No
                     continue
             print(f"⚠️ DeepSeek 第 {attempt + 1} 次未返回最终正文，重试")
         raise RuntimeError("DeepSeek 连续两次未返回最终正文")
-    except (OSError, urllib.error.HTTPError, ValueError, KeyError, RuntimeError) as error:
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError, IndexError, AttributeError) as error:
         print(f"⚠️ 板块AI分析不可用，使用规则分析：{error}")
         return deterministic_analysis(summaries), "规则分析（DeepSeek 回退）", model, f"{type(error).__name__}: {error}"
 
@@ -633,11 +648,11 @@ def export_data(frames: dict[str, pd.DataFrame], summaries: dict[str, dict], ana
             for date, row in data[fields].iterrows()
         ]
         quality = {
-            "status": DOWNLOAD_STATUS.get(code, "unknown"),
+            "status": "cached" if data.attrs.get("warning") else "official",
             "age_days": max(0, (datetime.now(SHANGHAI).date() - data.index[-1].date()).days),
             "has_amount": summaries[code]["amount_billion"] is not None,
             "calendar": INDEXES[code]["calendar"],
-            "note": "官方源本次更新" if DOWNLOAD_STATUS.get(code) == "official" else "本次下载失败，沿用仓库缓存",
+            "note": data.attrs.get("warning", UPDATED_NOTE),
         }
         history_path = f"/data/sectors/{code}.json"
         (WEB_SERIES_DIR / f"{code}.json").write_text(
@@ -647,7 +662,8 @@ def export_data(frames: dict[str, pd.DataFrame], summaries: dict[str, dict], ana
         indices.append(
             {
                 "code": code,
-                **{key: INDEXES[code][key] for key in ("name", "category", "source", "color", "calendar")},
+                **{key: INDEXES[code][key] for key in ("name", "category", "color", "calendar")},
+                "source": data.attrs.get("source", INDEXES[code]["source"]),
                 "start_date": data.index[0].date().isoformat(),
                 "latest_date": data.index[-1].date().isoformat(),
                 "history_path": history_path,
@@ -679,27 +695,40 @@ def export_data(frames: dict[str, pd.DataFrame], summaries: dict[str, dict], ana
     )
 
 
-def previous_a_share_date() -> str | None:
-    if not WEB_JSON_PATH.exists():
-        return None
-    return json.loads(WEB_JSON_PATH.read_text(encoding="utf-8")).get("latest_a_share_date")
-
-
 def job(*, force: bool = False) -> bool:
-    previous_date = previous_a_share_date()
-    raw_frames = download_all()
-    frames = {code: prepare_frame(frame) for code, frame in raw_frames.items()}
-    for code, frame in frames.items():
-        validate_frame(code, frame)
-    summaries = {code: build_summary(frame) for code, frame in frames.items()}
-    latest_a_share_date = max(
-        summary["market_date"]
-        for code, summary in summaries.items()
-        if INDEXES[code]["provider"] in {"csi", "cni"}
-    )
-    if not force and previous_date and latest_a_share_date <= previous_date:
-        print(f"没有新的A股交易日（最新 {latest_a_share_date}），跳过分析和提交")
+    previous = json.loads(WEB_JSON_PATH.read_text(encoding="utf-8")) if WEB_JSON_PATH.exists() else {}
+    prior = {item["code"]: item for item in previous.get("indices", [])}
+    cached = load_cached()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tasks = {code: pool.submit(download_sector, code, cached.get(code)) for code in INDEXES}
+        raw_frames = {code: task.result() for code, task in tasks.items()}
+    latest_a = max(frame.index[-1] for code, frame in raw_frames.items() if INDEXES[code]["calendar"] == "A股")
+    changed = False
+    for code, frame in raw_frames.items():
+        old = prior.get(code, {})
+        frame.attrs.setdefault("source", old.get("source", INDEXES[code]["source"]))
+        age = (datetime.now(SHANGHAI).date() - frame.index[-1].date()).days
+        if age > 10:
+            frame.attrs["warning"] = f"已滞后 {age} 天，保留历史"
+        elif INDEXES[code]["calendar"] == "A股" and frame.index[-1] < latest_a:
+            frame.attrs.setdefault("warning", "落后于其他 A 股指数，待补齐")
+        if "warning" in frame.attrs:
+            print(f"::warning::{code} {frame.attrs['warning']}，截至 {frame.index[-1].date()}")
+        if (
+            not frame.equals(cached.get(code))
+            or frame.attrs["source"] != old.get("source")
+            or frame.attrs.get("warning", UPDATED_NOTE) != old.get("quality", {}).get("note")
+        ):
+            changed = True
+    if not force and not changed:
+        print("各板块原始行情与数据质量均无变化，跳过分析和提交")
         return False
+    frames = {code: prepare_frame(frame) for code, frame in raw_frames.items()}
+    summaries = {code: build_summary(frame) for code, frame in frames.items()}
+    for code, frame in frames.items():
+        if "warning" in frame.attrs:
+            summaries[code]["warning"] = frame.attrs["warning"]
+    latest_a_share_date = latest_a.date().isoformat()
     bundle, source, model, ai_error = request_ai_analysis(summaries)
     analysis = {
         "market_date": latest_a_share_date,

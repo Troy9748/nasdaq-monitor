@@ -12,6 +12,18 @@ test("generated data satisfies the dashboard contract", async () => {
   ]);
 
   assert.equal(market.latest_date, market.summary.market_date);
+  assert.equal((await readJson("health.json")).data.market_date, market.latest_date);
+  assert.equal(market.series.length, context.series.length);
+  assert.ok(market.series.every((point, i, rows) => point.date === context.series[i].date &&
+    point.close > 0 && (!i || point.date > rows[i - 1].date)));
+  const audit = market.summary.context.calibration;
+  if (audit?.status) {
+    assert.equal(audit.missing_rows, 0);
+    assert.equal(audit.pending_rows + audit.supplemental_rows, market.series.filter(p => p.is_provisional).length);
+    assert.equal(market.series.findLast(p => p.source === "FRED").date, market.summary.provenance.authoritative_through);
+    assert.equal(market.summary.freshness.expected_market_date, market.latest_date);
+    assert.deepEqual(audit, context.calibration);
+  }
   assert.ok(["normal", "watch", "important", "critical"].includes(market.summary.alert.code));
   assert.ok(market.regime_analysis.stats["多头"].forward["60日"].samples > 0);
   assert.equal(market.summary.robust_log_trend.end_date, market.latest_date);
@@ -51,7 +63,10 @@ test("sector monitor exports eight usable core benchmarks", async () => {
   assert.ok(sectors.indices.every((item) => item.series.length > 200 && item.series.length <= 252));
   assert.ok(sectors.indices.every((item) => item.series.at(-1).date === item.latest_date));
   assert.ok(sectors.indices.every((item) => item.history_path && item.quality?.calendar));
-  assert.ok(sectors.indices.filter((item) => /^9/.test(item.code)).every((item) => item.series.at(-1).money_flow_ratio_pct != null));
+  for (const item of sectors.indices.filter((item) => /^9/.test(item.code))) {
+    const ratios = item.series.map(row => row.money_flow_ratio_pct).filter(value => value != null);
+    assert.ok(ratios.length && ratios.every(value => Number.isFinite(value) && Math.abs(value) <= 100));
+  }
   const histories = await Promise.all(sectors.indices.map((item) => readJson(`sectors/${item.code}.json`)));
   assert.ok(histories.every((item) => item.series.length >= 500));
   assert.ok(histories.every((item, index) => item.series.at(-1).date === sectors.indices[index].latest_date));

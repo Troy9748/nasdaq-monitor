@@ -4,17 +4,20 @@ import io
 import json
 import math
 import os
+import re
 import smtplib
 import subprocess
 import urllib.error
 import urllib.request
-import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -23,8 +26,6 @@ import yfinance as yf
 TICKER = "^NDX"
 MARKET_NAME = "NASDAQ-100"
 START_DATE = "1990-01-01"
-FRED_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=NASDAQ100&cosd=1990-01-01"
-FRED_CONTEXT_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=VXNCLS,DGS10"
 NASDAQ_COMPONENTS_URL = "https://api.nasdaq.com/api/quote/list-type/nasdaq100"
 CSV_PATH = Path("nasdaq100_daily_data.csv")
 CONTEXT_CSV_PATH = Path("market_context_daily.csv")
@@ -39,7 +40,7 @@ EMAIL_STATE_PATH = WEB_DATA_DIR / "email_state.json"
 WEB_CSV_PATH = WEB_DATA_DIR / CSV_PATH.name
 NEW_YORK = ZoneInfo("America/New_York")
 TREND_MODEL_VERSION = "2026-08-14.2"
-METHODOLOGY_VERSION = "2026-08-17.1"
+METHODOLOGY_VERSION = "2026-12-28.1"
 BENCHMARK_TICKERS = {
     "^GSPC": "SP500",
     "^NDXE": "NDXEqualWeight",
@@ -50,14 +51,16 @@ BENCHMARK_TICKERS = {
 CONTEXT_COLUMNS = [
     "VXN", "Treasury10Y", "BreadthEMA200Pct", "BreadthEMA20Pct", "BreadthEMA50Pct",
     "BreadthSampleSize", "NewHigh20Count", "NewLow20Count",
+    "VXNSource", "Treasury10YSource",
 ]
 BENCHMARK_COLUMNS = list(BENCHMARK_TICKERS.values())
 
 
 def fetch_bytes(url: str, timeout: int = 45) -> bytes:
+    options = [] if url.startswith("https://fred.stlouisfed.org/") else ["--http1.1", "-A", "Mozilla/5.0"]
     try:
         return subprocess.run(
-            ["curl", "--http1.1", "-sS", "--fail", "--max-time", str(timeout), "-H", "User-Agent: Mozilla/5.0", url],
+            ["curl", "-sS", "--fail", "-L", "--connect-timeout", "6", "--max-time", str(timeout), *options, url],
             check=True,
             capture_output=True,
             timeout=timeout + 5,
@@ -66,36 +69,55 @@ def fetch_bytes(url: str, timeout: int = 45) -> bytes:
         raise RuntimeError(f"网络下载失败: {error}") from error
 
 
+@lru_cache(maxsize=1)
+def _market_schedule(year: int) -> pd.DataFrame:
+    return xcals.get_calendar("NASDAQ", start=START_DATE, end=f"{year + 1}-01-01").schedule
+
+
+def closed_sessions(now=None) -> pd.DatetimeIndex:
+    now = now or datetime.now(NEW_YORK)
+    schedule = _market_schedule(now.year)
+    return schedule.index[schedule["close"] <= now]
+
+
+def download_fred_series(series_id: str) -> pd.Series:
+    # FRED publishes the same observations as a CSV and on its data page.
+    for table in (False, True):
+        try:
+            if table:
+                html = fetch_bytes(f"https://fred.stlouisfed.org/data/{series_id}", timeout=15).decode()
+                rows = re.findall(r"#(\d{4}-\d{2}-\d{2})\|[ \t]*(-?\d+(?:\.\d+)?)[ \t]*\r?$", html, re.M)
+                frame = pd.DataFrame(rows, columns=["observation_date", series_id])
+            else:
+                raw = fetch_bytes(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", timeout=15)
+                frame = pd.read_csv(io.BytesIO(raw), na_values=".", usecols=["observation_date", series_id])
+            frame.index = pd.to_datetime(frame["observation_date"], format="%Y-%m-%d").rename("Date")
+            values = pd.to_numeric(frame[series_id]).dropna().sort_index().loc[START_DATE:]
+            if values.empty or values.index.has_duplicates or values.index.hasnans or not np.isfinite(values).all():
+                raise ValueError(f"FRED {series_id} 数据不完整或重复")
+            return values
+        except (RuntimeError, ValueError, KeyError) as error:
+            if table:
+                raise
+            print(f"⚠️ FRED {series_id} CSV 不可用，改查同源数据表 ({type(error).__name__})")
+
+
 def download_fred_history() -> pd.DataFrame:
-    content = fetch_bytes(FRED_URL)
-    data = pd.read_csv(
-        io.BytesIO(content),
-        parse_dates=["observation_date"],
-        na_values=".",
-    )
-    if data.empty or "NASDAQ100" not in data:
-        raise RuntimeError("FRED NASDAQ-100 行情下载为空或缺少 NASDAQ100 列")
-    result = (
-        data.rename(columns={"observation_date": "Date", "NASDAQ100": "Close"})
-        .set_index("Date")[["Close"]]
-        .dropna()
-        .sort_index()
-    )
+    result = download_fred_series("NASDAQ100").to_frame("Close")
+    if (result["Close"] <= 0).any():
+        raise ValueError("FRED NASDAQ-100 收盘价非正")
     result["Source"] = "FRED"
     result["Is_Provisional"] = False
     return result
 
 
 def download_recent_history() -> pd.DataFrame:
-    data = yf.download(
-        TICKER,
-        period="1mo",
-        interval="1d",
-        auto_adjust=False,
-        progress=False,
-        multi_level_index=False,
-        timeout=30,
-    )
+    # A month covers delayed releases and short outages. Older gaps are repaired separately.
+    try:
+        return yahoo_closes(datetime.now(NEW_YORK).date() - pd.Timedelta(days=35), datetime.now(NEW_YORK).date())
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError):
+        data = yf.download(TICKER, period="1mo", interval="1d", auto_adjust=False,
+                           progress=False, multi_level_index=False, timeout=12)
     if data.empty or "Close" not in data:
         raise RuntimeError("Yahoo Finance 最新 NASDAQ-100 行情下载为空或缺少 Close 列")
     recent = data[["Close"]].dropna()
@@ -104,12 +126,30 @@ def download_recent_history() -> pd.DataFrame:
     return recent
 
 
+def yahoo_closes(start, end) -> pd.DataFrame:
+    first = int(pd.Timestamp(start, tz="UTC").timestamp())
+    last = int((pd.Timestamp(end, tz="UTC") + pd.Timedelta(days=1)).timestamp())
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/%5ENDX"
+           f"?period1={first}&period2={last}&interval=1d&events=history")
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=12) as response:
+        result = json.load(response)["chart"]["result"][0]
+    if result["meta"]["symbol"] != TICKER:
+        raise ValueError("Yahoo 指数代码不符")
+    dates = pd.to_datetime(result["timestamp"], unit="s", utc=True).tz_convert(NEW_YORK).tz_localize(None).normalize()
+    frame = pd.DataFrame({"Close": result["indicators"]["quote"][0]["close"]}, index=dates.rename("Date")).dropna()
+    if frame.empty or frame.index.has_duplicates or not np.isfinite(frame.Close).all() or (frame.Close <= 0).any():
+        raise ValueError("Yahoo 收盘价缺失或无效")
+    return frame
+
+
 def merge_recent_history(fred: pd.DataFrame, recent: pd.DataFrame) -> pd.DataFrame:
     base = fred.copy()
     if "Source" not in base:
         base["Source"] = "FRED"
     if "Is_Provisional" not in base:
         base["Is_Provisional"] = False
+    if recent.index.has_duplicates or (recent.Close <= 0).any() or not np.isfinite(recent.Close).all():
+        raise ValueError("Yahoo 数据存在重复日期或无效收盘价")
     for date, row in recent.iterrows():
         if date not in base.index or bool(base.at[date, "Is_Provisional"]):
             base.loc[date, ["Close", "Source", "Is_Provisional"]] = [
@@ -157,60 +197,120 @@ def load_stored_history(path: Path = CSV_PATH) -> pd.DataFrame:
     result = data[["Close"]].copy()
     result["Source"] = data["Source"] if "Source" in data else "FRED"
     result["Is_Provisional"] = data["Is_Provisional"] if "Is_Provisional" in data else False
-    result["Is_Provisional"] = result["Is_Provisional"].astype(bool)
+    if (result.index.has_duplicates or result.index.hasnans or not result.index.is_monotonic_increasing
+            or not result["Is_Provisional"].isin([True, False]).all()
+            or not result["Source"].isin(["FRED", "Yahoo"]).all()
+            or not result["Is_Provisional"].eq(result["Source"].eq("Yahoo")).all()):
+        raise RuntimeError("历史日期或来源标记异常，停止覆盖")
     return result
 
 
 def download_history(*, refresh_fred: bool = False) -> pd.DataFrame:
     stored = load_stored_history() if CSV_PATH.exists() else None
-    audit = None
-    if refresh_fred or not CSV_PATH.exists():
-        try:
-            fred = download_fred_history()
-            if stored is not None:
-                audit = build_calibration_audit(stored, fred)
-            print("✅ FRED 权威历史校准完成")
-        except Exception as error:
-            print(f"⚠️ FRED 暂时不可用，使用仓库中的权威历史缓存: {error}")
-            fred = load_stored_history()
-    else:
-        fred = stored
-        print("使用仓库中的 FRED 历史基准；本次不执行全量校准")
+    sessions = closed_sessions()
+    if stored is not None:
+        stored = stored.loc[stored.index.isin(sessions)]
     try:
-        result = merge_recent_history(fred, download_recent_history())
+        fred = download_fred_history()
+        fred = fred.loc[fred.index.isin(sessions)]
+        if fred.empty or fred.index.has_duplicates or not np.isfinite(fred.Close).all() or (fred.Close <= 0).any():
+            raise ValueError("FRED 日期或价格无效")
+        if stored is None and fred.index.min() != sessions[0]:
+            raise ValueError("首次下载缺少 1990 年起点")
+        audit = build_calibration_audit(stored if stored is not None else fred, fred)
+        result = fred.combine_first(stored) if stored is not None else fred
+        audit["status"] = "已校准"
+        audit["fred_through"] = fred.index[-1].date().isoformat()
+        print(f"✅ FRED 截至 {audit['fred_through']}，已校准 {audit['corrected_rows']} 行临时收盘")
     except Exception as error:
-        # ponytail: Yahoo 是时效补充源；不可用时保留 FRED，旧日期检查会阻止重复日报。
-        print(f"⚠️ Yahoo 最新行情不可用，仅使用 FRED: {error}")
-        result = fred
-    if audit:
-        result.attrs["calibration_audit"] = audit
+        if stored is None or stored.empty:
+            raise RuntimeError("FRED 不可用且缺少历史缓存") from error
+        print(f"::warning::FRED 校准失败，保留仓库历史 ({error})")
+        result = stored.copy()
+        audit = {**build_calibration_audit(stored, stored.iloc[:0]), "status": "下载失败，使用缓存"}
+
+    if sessions[-1] not in result.index or bool(result.iloc[-1].get("Is_Provisional")):
+        try:
+            recent = download_recent_history()
+            result = merge_recent_history(result, recent.loc[recent.index.isin(sessions)])
+        except Exception as error:
+            print(f"::warning::Yahoo 最新行情不可用 ({error})")
+
+    # Only request the missing interval and check its overlap against trusted closes.
+    gaps = sessions[sessions <= result.index.max()].difference(result.index)
+    if len(gaps) and len(result) >= 200:
+        try:
+            start = max(sessions[0], gaps[0] - pd.Timedelta(days=7))
+            end = min(sessions[-1], gaps[-1] + pd.Timedelta(days=7))
+            extra = yahoo_closes(start, end)
+            overlap = result.index.intersection(extra.index)
+            if overlap.empty or not np.allclose(extra.loc[overlap, "Close"], result.loc[overlap, "Close"], rtol=0.001):
+                raise ValueError("缺口周边的收盘价未通过交叉核对")
+            result = merge_recent_history(result, extra.loc[extra.index.isin(gaps)])
+        except Exception as error:
+            print(f"::warning::历史缺口未能补齐 ({error})")
+    result.index.name = "Date"
+    pending = result.index[result["Is_Provisional"].astype(bool)]
+    trusted = result.index[result["Source"].eq("FRED")]
+    if trusted.empty:
+        raise RuntimeError("缺少 FRED 权威历史")
+    audit["pending_rows"] = int((pending > trusted[-1]).sum())
+    audit["supplemental_rows"] = int((pending < trusted[-1]).sum())
+    audit["missing_rows"] = len(sessions[sessions <= result.index[-1]].difference(result.index))
+    if audit["status"] == "已校准" and (audit["pending_rows"] or fred.index[-1] < trusted[-1]):
+        audit["status"] = "等待更新" if audit["pending_rows"] <= 1 else "校准延迟"
+    result.attrs["calibration_audit"] = audit
     return result
 
 
+def _official_context(column: str) -> pd.Series:
+    if column == "VXN":
+        url = "https://cdn-api.cboe.com/api/global/us_indices/daily_prices/VXN_History.csv"
+        date, value = "DATE", "CLOSE"
+    else:
+        year = datetime.now(NEW_YORK).year
+        url = (
+            "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+            f"daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve"
+            f"&field_tdr_date_value={year}&page&_format=csv"
+        )
+        date, value = "Date", "10 Yr"
+    frame = pd.read_csv(io.BytesIO(fetch_bytes(url, timeout=10)))
+    frame.index = pd.to_datetime(frame[date], format="%m/%d/%Y")
+    return pd.to_numeric(frame[value], errors="coerce").dropna()
+
+
 def download_fred_context() -> pd.DataFrame:
-    content = fetch_bytes(FRED_CONTEXT_URL)
+    # Keep each feed independent. A late Treasury release must not hide the VXN close.
     frames = []
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        for name in archive.namelist():
-            if not name.endswith(".csv"):
-                continue
-            frame = pd.read_csv(archive.open(name), parse_dates=["observation_date"], na_values=".")
-            frames.append(frame.set_index("observation_date"))
-    if not frames:
-        raise RuntimeError("FRED VXN/10年期美债数据包中没有 CSV")
-    data = pd.concat(frames, axis=1).sort_index()
-    if not {"VXNCLS", "DGS10"}.issubset(data.columns):
-        raise RuntimeError("FRED 市场环境数据缺少 VXNCLS 或 DGS10")
-    return data.rename(columns={"VXNCLS": "VXN", "DGS10": "Treasury10Y"})[
-        ["VXN", "Treasury10Y"]
-    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        requests = {
+            ("VXN", "FRED"): pool.submit(download_fred_series, "VXNCLS"),
+            ("Treasury10Y", "FRED"): pool.submit(download_fred_series, "DGS10"),
+            ("VXN", "Cboe"): pool.submit(_official_context, "VXN"),
+            ("Treasury10Y", "美国财政部"): pool.submit(_official_context, "Treasury10Y"),
+        }
+        for (column, source), future in requests.items():
+            try:
+                series = future.result()
+                valid = series.between(0, 250, inclusive="right") if column == "VXN" else series.between(-5, 40)
+                series = series[valid & ~series.index.duplicated(keep="last")]
+                if series.empty:
+                    raise ValueError("无有效观测值")
+                frames.append(pd.DataFrame({column: series, column + "Source": source}))
+            except Exception as error:
+                print(f"⚠️ {source} {column} 下载失败: {error}")
+    result = pd.DataFrame()
+    for frame in frames:
+        result = result.combine_first(frame)
+    return result.sort_index()
 
 
 def load_context_history() -> pd.DataFrame:
     history = (
         pd.read_csv(CONTEXT_CSV_PATH, parse_dates=["Date"]).set_index("Date")
         if CONTEXT_CSV_PATH.exists()
-        else pd.DataFrame(columns=["VXN", "Treasury10Y"])
+        else pd.DataFrame(index=pd.DatetimeIndex([], name="Date"))
     )
     if BENCHMARK_CSV_PATH.exists():
         benchmark = pd.read_csv(BENCHMARK_CSV_PATH, parse_dates=["Date"]).set_index("Date")
@@ -218,48 +318,32 @@ def load_context_history() -> pd.DataFrame:
     return history
 
 
-def download_recent_context() -> dict:
+def download_recent_context() -> pd.DataFrame:
     data = yf.download(
-        ["^VXN", "^TNX", "^NDXA200R"],
-        period="1mo",
-        interval="1d",
-        auto_adjust=False,
-        progress=False,
-        group_by="column",
-        timeout=30,
+        ["^VXN", "^TNX"], period="1y", interval="1d", auto_adjust=False,
+        progress=False, group_by="column", timeout=10,
     )
     if data.empty or "Close" not in data:
         raise RuntimeError("Yahoo VXN/10年期美债行情下载为空")
-    close = data["Close"]
-    result = {}
-    for ticker, name in (("^VXN", "vxn"), ("^TNX", "treasury10y")):
-        series = close[ticker].dropna()
-        if not series.empty:
-            result[name] = {
-                "value": round(float(series.iloc[-1]), 2),
-                "as_of": pd.Timestamp(series.index[-1]).date().isoformat(),
-                "source": "Yahoo（临时）",
-            }
-    breadth = close["^NDXA200R"].dropna() if "^NDXA200R" in close else pd.Series(dtype=float)
-    if not breadth.empty:
-        result["breadth"] = {
-            "above_ema200_pct": round(float(breadth.iloc[-1]), 2),
-            "above_ema200_count": None,
-            "sample_size": None,
-            "as_of": pd.Timestamp(breadth.index[-1]).date().isoformat(),
-            "source": "NDXA200R（Yahoo）",
-        }
-    return result
+    recent = data["Close"].rename(columns={"^VXN": "VXN", "^TNX": "Treasury10Y"})
+    recent.index = pd.to_datetime(recent.index).tz_localize(None).normalize()
+    for column, lower, upper in (("VXN", 0, 250), ("Treasury10Y", -5, 40)):
+        if column in recent:
+            recent[column] = recent[column].where(recent[column].between(lower, upper, inclusive="right"))
+            recent.loc[recent[column].notna(), column + "Source"] = "Yahoo（临时）"
+    return recent.dropna(how="all").sort_index()
 
 
 def latest_context_value(data: pd.DataFrame, column: str) -> dict | None:
     series = data[column].dropna() if column in data else pd.Series(dtype=float)
     if series.empty:
         return None
+    date = series.index[-1]
+    source = data.loc[date].get(column + "Source")
     return {
-        "value": round(float(series.iloc[-1]), 2),
-        "as_of": pd.Timestamp(series.index[-1]).date().isoformat(),
-        "source": "FRED",
+        "value": round(float(series.loc[date]), 2),
+        "as_of": date.date().isoformat(),
+        "source": source if pd.notna(source) else "历史缓存",
     }
 
 
@@ -276,7 +360,7 @@ def download_component_rows() -> list[dict]:
         NASDAQ_COMPONENTS_URL,
         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json, text/plain, */*"},
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(request, timeout=7) as response:
         result = json.load(response)
     rows = result["data"]["data"]["rows"]
     symbols = {row["symbol"].replace("/", "-") for row in rows if row.get("symbol")}
@@ -299,7 +383,7 @@ def calculate_top10_proxy(rows: list[dict]) -> dict:
             change = float(str(row.get("percentageChange", "")).replace("%", "").replace("+", ""))
         except ValueError:
             continue
-        if market_cap > 0:
+        if market_cap > 0 and math.isfinite(market_cap) and math.isfinite(change):
             parsed.append((row["symbol"], market_cap, change))
     if len(parsed) < 90:
         raise RuntimeError("Nasdaq 成分接口缺少足够的市值或涨跌幅字段")
@@ -313,123 +397,168 @@ def calculate_top10_proxy(rows: list[dict]) -> dict:
     }
 
 
-def download_benchmark_history(*, full: bool = False) -> pd.DataFrame:
+def download_benchmark_history(*, full: bool = False, market_date=None) -> pd.DataFrame:
+    result = pd.DataFrame()
     try:
         data = yf.download(
-            list(BENCHMARK_TICKERS),
-            period="max" if full else "1mo",
-            interval="1d",
-            auto_adjust=True,
-            progress=False,
-            group_by="column",
-            threads=True,
-            timeout=45,
+            list(BENCHMARK_TICKERS), period="max" if full else "1y", interval="1d",
+            auto_adjust=True, progress=False, group_by="column", threads=True, timeout=10,
         )
-        if data.empty or "Close" not in data:
-            raise RuntimeError("Yahoo 基准行情下载为空")
-        close = data["Close"] if isinstance(data.columns, pd.MultiIndex) else data[["Close"]]
-        if not isinstance(close, pd.DataFrame):
-            close = close.to_frame()
-        result = pd.DataFrame(index=pd.to_datetime(close.index).tz_localize(None).normalize())
-        for ticker, column in BENCHMARK_TICKERS.items():
-            source = close[ticker] if ticker in close else pd.Series(dtype=float)
-            if not source.empty:
-                result[column] = source.to_numpy(dtype=float)
-        result.index.name = "Date"
-        return result.dropna(how="all").sort_index()
+        close = data["Close"].rename(columns=BENCHMARK_TICKERS).reindex(columns=BENCHMARK_COLUMNS)
+        close.index = pd.to_datetime(close.index).tz_localize(None).normalize()
+        result = close.replace([np.inf, -np.inf], np.nan)
+        for column in BENCHMARK_COLUMNS:
+            if column != "Treasury3M":
+                result[column] = result[column].where(result[column] > 0)
+        result = result.dropna(how="all").sort_index()
     except Exception as error:
-        print(f"⚠️ Yahoo 基准限流，切换 Nasdaq/FRED 备用源: {error}")
-        return download_benchmark_fallback(full=full)
+        print(f"⚠️ Yahoo 基准行情不可用: {error}")
+    # Yahoo can return a successful frame with empty or stale individual columns.
+    end = pd.Timestamp(market_date) if market_date is not None else result.last_valid_index()
+    missing = [c for c in BENCHMARK_COLUMNS if c not in result or end is None or pd.isna(result[c].get(end))]
+    if missing:
+        result = result.combine_first(download_benchmark_fallback(full=full, missing=missing))
+    result.index.name = "Date"
+    return result.sort_index()
 
 
-def download_benchmark_fallback(*, full: bool = False) -> pd.DataFrame:
+def _nasdaq_equal_weight(full: bool) -> pd.Series:
     end = datetime.now(NEW_YORK).date()
     start = (pd.Timestamp(end) - pd.DateOffset(years=10 if full else 1)).date()
-    frames = []
-    for symbol, asset_class, column in (
-        ("SPY", "etf", "SP500"),
-        ("NDXE", "index", "NDXEqualWeight"),
-        ("IWM", "etf", "Russell2000"),
-        ("QQQ", "etf", "QQQ"),
-    ):
-        url = (
-            f"https://api.nasdaq.com/api/quote/{symbol}/historical?assetclass={asset_class}"
-            f"&fromdate={start.isoformat()}&todate={end.isoformat()}&limit=5000"
-        )
-        payload = json.loads(fetch_bytes(url))
-        rows = (((payload.get("data") or {}).get("tradesTable") or {}).get("rows") or [])
-        if not rows:
-            continue
-        frame = pd.DataFrame(
-            {
-                "Date": pd.to_datetime([row["date"] for row in rows]),
-                column: [float(str(row["close"]).replace(",", "").replace("$", "")) for row in rows],
-            }
-        ).set_index("Date")
-        frames.append(frame)
-    try:
-        treasury = pd.read_csv(
-            io.BytesIO(fetch_bytes("https://fred.stlouisfed.org/graph/fredgraph.csv?id=DTB3", timeout=15)),
-            parse_dates=["observation_date"],
-            na_values=".",
-        ).rename(columns={"observation_date": "Date", "DTB3": "Treasury3M"}).set_index("Date")
-        frames.append(treasury)
-    except Exception as error:
-        print(f"⚠️ FRED 3个月国库券备用序列不可用: {error}")
-    if len(frames) < 4:
-        raise RuntimeError("Nasdaq/FRED 备用基准返回不完整")
-    result = pd.concat(frames, axis=1).sort_index()
-    result.index.name = "Date"
-    result.attrs["benchmark_source"] = "Nasdaq NDXE + SPY/IWM/QQQ ETF proxies; FRED DTB3"
-    return result
+    url = (
+        "https://api.nasdaq.com/api/quote/NDXE/historical?assetclass=index"
+        f"&fromdate={start.isoformat()}&todate={end.isoformat()}&limit=5000"
+    )
+    payload = json.loads(fetch_bytes(url, timeout=10))
+    rows = payload["data"]["tradesTable"]["rows"]
+    return pd.Series(
+        [float(row["close"].replace(",", "").replace("$", "")) for row in rows],
+        index=pd.to_datetime([row["date"] for row in rows]),
+    )
 
 
-def calculate_breadth(symbols: list[str]) -> dict:
+def download_benchmark_fallback(*, full: bool = False, missing=None) -> pd.DataFrame:
+    # Never splice SPY/IWM share prices into index levels, or raw QQQ into adjusted QQQ.
+    sources = {
+        "SP500": (download_fred_series, "SP500"),
+        "NDXEqualWeight": (_nasdaq_equal_weight, full),
+        "Treasury3M": (download_fred_series, "DTB3"),
+    }
+    columns = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {key: pool.submit(fn, arg) for key, (fn, arg) in sources.items()
+                if missing is None or key in missing}
+        for key, future in jobs.items():
+            try:
+                series = future.result().dropna()
+                if key != "Treasury3M":
+                    series = series[series > 0]
+                columns[key] = series[~series.index.duplicated(keep="last")]
+            except Exception as error:
+                print(f"⚠️ {key} 备用基准不可用，保留缓存: {error}")
+    return pd.DataFrame(columns).sort_index()
+
+
+def _component_symbols(date: pd.Timestamp) -> list[str]:
+    request = urllib.request.Request(
+        "https://indexes.nasdaq.com/Index/WeightingData",
+        data=f"id=NDX&tradeDate={date.date()}&timeOfDay=EOD".encode(),
+    )
+    with urllib.request.urlopen(request, timeout=6) as response:
+        payload = json.load(response)
+    symbols = {row["Symbol"].strip().replace("/", "-") for row in payload["aaData"]}
+    if not 90 <= len(symbols) <= 115 or len(symbols) != int(payload["iTotalRecords"]):
+        raise ValueError("Nasdaq 当日成分名单不完整")
+    return sorted(symbols)
+
+
+def _component_closes(symbols: list[str]) -> pd.DataFrame:
     data = yf.download(
-        symbols,
-        period="1y",
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        group_by="column",
-        threads=True,
-        timeout=45,
+        symbols, period="2y", interval="1d", auto_adjust=True, progress=False,
+        group_by="column", threads=16, timeout=6,
     )
     if data.empty or "Close" not in data:
         raise RuntimeError("NASDAQ-100 成分股日线下载为空")
     close = data["Close"]
-    observations = {period: [] for period in (20, 50, 200)}
-    new_highs = 0
-    new_lows = 0
-    dates = []
-    for symbol in close.columns:
-        series = close[symbol].dropna()
-        if len(series) < 200:
-            continue
-        latest = float(series.iloc[-1])
-        for period in observations:
-            observations[period].append(
-                latest > float(series.ewm(span=period, adjust=False).mean().iloc[-1])
-            )
-        window = series.iloc[-20:]
-        new_highs += latest >= float(window.max())
-        new_lows += latest <= float(window.min())
-        dates.append(pd.Timestamp(series.index[-1]))
-    sample_size = len(observations[200])
+    close.index = pd.to_datetime(close.index).tz_localize(None).normalize()
+    return close.where(np.isfinite(close) & (close > 0)).sort_index()
+
+
+def calculate_breadth(symbols: list[str], close=None, date=None) -> dict:
+    if close is None:
+        close = _component_closes(symbols)
+    date = pd.Timestamp(date) if date is not None else close.index[-1]
+    if date not in close.index:
+        raise ValueError("当日成分股收盘缺失")
+    prices = close.loc[:date].tail(252).reindex(columns=symbols)
+    prices = prices.loc[:, prices.iloc[-1].notna() & (prices.count() >= 200)]
+    sample_size = len(prices.columns)
     if sample_size < 80:
-        raise RuntimeError(f"仅有 {sample_size} 个成分股具备 200 日数据")
+        raise RuntimeError(f"仅有 {sample_size} 个成分股具备当日及 200 日数据")
+    latest = prices.iloc[-1]
     result = {
         "sample_size": sample_size,
-        "new_high20_count": new_highs,
-        "new_low20_count": new_lows,
-        "as_of": max(dates).date().isoformat(),
+        "new_high20_count": int((latest >= prices.tail(20).max()).sum()),
+        "new_low20_count": int((latest <= prices.tail(20).min()).sum()),
+        "as_of": date.date().isoformat(),
         "source": "Nasdaq 成分名单 + Yahoo 日线",
     }
-    for period, values in observations.items():
-        above = sum(values)
+    for period in (20, 50, 200):
+        above = int((latest > prices.ewm(span=period, adjust=False, ignore_na=True).mean().iloc[-1]).sum())
         result[f"above_ema{period}_pct"] = round(above / sample_size * 100, 2)
         result[f"above_ema{period}_count"] = above
     return result
+
+
+def _update_breadth(history, market_date, market_index, previous):
+    date = pd.Timestamp(market_date)
+    cached = previous.get("breadth") or {}
+    latest = cached if cached.get("as_of") == date.date().isoformat() else None
+    dates = [date]
+    stored = history.get("BreadthEMA200Pct", pd.Series(dtype=float)).dropna()
+    if market_index is not None and not stored.empty:
+        # ponytail: 每轮最多补 7 个缺口，2 年成分行情只用于最近 1 年，给 EMA200 留出预热期。
+        window = market_index[(market_index < date) & (market_index >= stored.index.min())][-251:]
+        dates.extend(window[stored.reindex(window).isna()][-7:])
+    lists = {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        info = pool.submit(download_component_rows)
+        pending = {day: pool.submit(_component_symbols, day) for day in dates}
+        try:
+            rows = info.result()
+        except Exception as error:
+            rows = []
+            print(f"⚠️ Nasdaq 市值快照不可用: {error}")
+        for day, future in pending.items():
+            try:
+                lists[day] = future.result()
+            except Exception as error:
+                print(f"⚠️ Nasdaq {day.date()} 成分名单不可用: {error}")
+    current = sorted({row["symbol"].replace("/", "-") for row in rows if row.get("symbol")})
+    if current and date not in lists and date.date() == datetime.now(NEW_YORK).date():
+        lists[date] = current
+    if lists:
+        try:
+            close = _component_closes(sorted(set().union(*lists.values())))
+            for day, symbols in lists.items():
+                try:
+                    breadth = calculate_breadth(symbols, close=close, date=day)
+                except (ValueError, RuntimeError) as error:
+                    print(f"⚠️ {day.date()} 无法计算宽度: {error}")
+                    continue
+                if day == date:
+                    latest = breadth
+                else:
+                    history = record_context_history(history, {"breadth": breadth})
+                    print(f"✅ 已按当日成分补齐 {day.date()} 宽度")
+        except Exception as error:
+            print(f"⚠️ 成分股日线宽度不可用: {error}")
+    if latest and current and current == lists.get(date) and date.date() == datetime.now(NEW_YORK).date():
+        try:
+            latest["concentration"] = calculate_top10_proxy(rows)
+        except (ValueError, RuntimeError) as error:
+            print(f"⚠️ 前十大贡献不可用: {error}")
+    return history, latest
 
 
 def load_previous_context() -> dict:
@@ -438,63 +567,66 @@ def load_previous_context() -> dict:
     return json.loads(WEB_CONTEXT_PATH.read_text(encoding="utf-8"))
 
 
-def build_market_context(*, refresh_fred: bool = False) -> tuple[pd.DataFrame, dict]:
-    history = load_context_history()
-    cached_history = history.copy()
-    if refresh_fred or history.empty:
-        try:
-            history = download_fred_context()
-            for column in cached_history.columns.difference(history.columns):
-                history[column] = cached_history[column]
-            print("✅ FRED VXN 与 10年期美债校准完成")
-        except Exception as error:
-            print(f"⚠️ FRED 市场环境数据不可用，使用缓存: {error}")
+def build_market_context(
+    *, refresh_fred: bool = False, market_date=None, market_index=None,
+) -> tuple[pd.DataFrame, dict]:
+    date = pd.Timestamp(market_date or datetime.now(NEW_YORK).date())
+    history = load_context_history().sort_index()
     previous = load_previous_context()
-    context = {
-        "vxn": newest_context_value(latest_context_value(history, "VXN"), previous.get("vxn")),
-        "treasury10y": newest_context_value(
-            latest_context_value(history, "Treasury10Y"), previous.get("treasury10y")
-        ),
-        "breadth": previous.get("breadth"),
-        "calibration": previous.get("calibration"),
-    }
-    breadth_updated = False
-    try:
-        recent = download_recent_context()
-        breadth_updated = "breadth" in recent
-        context.update(recent)
-    except Exception as error:
-        print(f"⚠️ Yahoo 市场环境数据不可用，使用缓存: {error}")
-    if not breadth_updated or not (context.get("breadth") or {}).get("above_ema50_pct"):
+    for column in ("VXN", "Treasury10Y"):
+        # 旧版 CSV 只保存 FRED 数值，Yahoo 临时值仅在网页快照中。
+        if not history.empty and column in history and column + "Source" not in history:
+            history.loc[history[column].notna(), column + "Source"] = "FRED"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        official_future = pool.submit(download_fred_context)
         try:
-            rows = download_component_rows()
-            try:
-                context["breadth"] = calculate_breadth(
-                    sorted({row["symbol"].replace("/", "-") for row in rows if row.get("symbol")})
-                )
-            except Exception as error:
-                print(f"⚠️ 成分股日线宽度不可用，保留缓存: {error}")
-            if context.get("breadth"):
-                context["breadth"] = {
-                    **context["breadth"],
-                    "concentration": calculate_top10_proxy(rows),
-                    "constituent_history": "仅从功能启用日起逐日保存当时名单；不以当前名单回填历史",
-                }
+            recent = download_recent_context().loc[:date]
+            history = history.combine_first(recent)
         except Exception as error:
-            print(f"⚠️ NASDAQ-100 市场广度不可用，使用缓存: {error}")
+            print(f"⚠️ Yahoo 市场环境数据不可用: {error}")
+        try:
+            benchmark = download_benchmark_history(
+                full=refresh_fred or not set(BENCHMARK_COLUMNS).issubset(history.columns),
+                market_date=date,
+            )
+            history = benchmark.loc[:date].combine_first(history)
+        except Exception as error:
+            print(f"⚠️ 相对强弱基准不可用，使用缓存: {error}")
+        try:
+            official = official_future.result()
+            if not official.empty:
+                for column in ("VXN", "Treasury10Y"):
+                    source = column + "Source"
+                    if source in official and source in history:
+                        keep = history[source].eq("FRED").reindex(official.index, fill_value=False)
+                        official.loc[keep & official[source].ne("FRED"), [column, source]] = np.nan
+                history = official.loc[:date].combine_first(history)
+        except Exception as error:
+            print(f"⚠️ 官方市场环境数据不可用，保留缓存: {error}")
+    history = history.sort_index()
     try:
-        benchmark = download_benchmark_history(
-            full=refresh_fred or not {"SP500", "NDXEqualWeight", "Russell2000", "QQQ"}.issubset(history.columns)
-        )
-        history = history.combine_first(benchmark)
-        history.update(benchmark)
+        history, breadth = _update_breadth(history, date, market_index, previous)
     except Exception as error:
-        print(f"⚠️ 相对强弱基准不可用，使用缓存: {error}")
+        print(f"⚠️ 宽度不可用，保留历史记录: {error}")
+        breadth = None
+    context = {"breadth": breadth, "calibration": previous.get("calibration")}
+    for name, column in (("vxn", "VXN"), ("treasury10y", "Treasury10Y")):
+        item = previous.get(name)
+        if item and item.get("as_of", "") > date.date().isoformat():
+            item = None
+        context[name] = newest_context_value(latest_context_value(history.loc[:date], column), item)
     return history, context
 
 
 def record_context_history(history: pd.DataFrame, context: dict) -> pd.DataFrame:
     result = history.copy()
+    for name, column in (("vxn", "VXN"), ("treasury10y", "Treasury10Y")):
+        item = context.get(name) or {}
+        if item.get("as_of") and item.get("value") is not None:
+            date = pd.Timestamp(item["as_of"])
+            if column not in result or date not in result.index or pd.isna(result.at[date, column]):
+                result.at[date, column] = item["value"]
+                result.at[date, column + "Source"] = item.get("source", "历史缓存")
     mappings = {
         "above_ema20_pct": "BreadthEMA20Pct",
         "above_ema50_pct": "BreadthEMA50Pct",
@@ -529,10 +661,14 @@ def annotate_context_freshness(context: dict, market_date) -> dict:
 def build_freshness(data: pd.DataFrame) -> dict:
     latest_date = data.index[-1].date()
     age_days = (datetime.now(NEW_YORK).date() - latest_date).days
-    status = "正常" if age_days <= 3 else "延迟" if age_days <= 5 else "严重过期"
+    sessions = closed_sessions()
+    lag = int((sessions > data.index[-1]).sum())
+    status = "正常" if not lag else "延迟" if lag == 1 else "严重过期"
     return {
         "status": status,
         "age_days": age_days,
+        "expected_market_date": sessions[-1].date().isoformat(),
+        "lag_sessions": lag,
         "latest_market_date": latest_date.isoformat(),
         "checked_at": datetime.now(ZoneInfo("UTC")).isoformat(),
     }
@@ -777,7 +913,7 @@ def calculate_indicators(prices: pd.DataFrame, *, advanced: bool = False) -> pd.
     data["MACD_Signal"] = data["MACD"].ewm(span=9, adjust=False).mean()
     data["MACD_Histogram"] = data["MACD"] - data["MACD_Signal"]
     data["ROC20_Pct"] = close.pct_change(20) * 100
-    data["RSI14"] = 100 - (100 / (1 + relative_strength))
+    data["RSI14"] = (100 - (100 / (1 + relative_strength))).mask(losses.eq(0), np.where(gains.gt(0), 100, 50))
     data["Volatility20_Pct"] = daily_return.rolling(20).std() * math.sqrt(252) * 100
     data["High252"] = close.rolling(252).max()
     data["Distance_EMA200_Pct"] = (close / data["EMA200"] - 1) * 100
@@ -803,8 +939,10 @@ def validate_history(data: pd.DataFrame) -> None:
         raise RuntimeError(f"NASDAQ-100 数据不足 200 行，仅有 {len(data)} 行")
     if not data.index.is_monotonic_increasing or data.index.has_duplicates:
         raise RuntimeError("NASDAQ-100 日期索引无序或存在重复")
-    if not math.isfinite(float(data.iloc[-1]["Close"])) or float(data.iloc[-1]["Close"]) <= 0:
-        raise RuntimeError("NASDAQ-100 最新收盘价无效")
+    if not np.isfinite(data["Close"]).all() or (data["Close"] <= 0).any():
+        raise RuntimeError("NASDAQ-100 历史存在无效收盘价")
+    if (data.attrs.get("calibration_audit") or {}).get("missing_rows"):
+        raise RuntimeError("NASDAQ-100 仍有缺失交易日，保留上版数据")
     if data.index[-1].date() > datetime.now(NEW_YORK).date():
         raise RuntimeError("NASDAQ-100 最新行情日期晚于纽约当前日期")
     if (datetime.now(NEW_YORK).date() - data.index[-1].date()).days > 7:
@@ -954,7 +1092,7 @@ def _bounded(value: float, low: float = 0, high: float = 100) -> float:
 
 
 def build_relative_strength(data: pd.DataFrame, context_history: pd.DataFrame) -> dict:
-    aligned = context_history.reindex(data.index).ffill(limit=5)
+    aligned = context_history.reindex(index=data.index, columns=BENCHMARK_COLUMNS)
     windows = {"3个月": 63, "1年": 252, "3年": 756}
     labels = {
         "SP500": "标普500",
@@ -965,24 +1103,28 @@ def build_relative_strength(data: pd.DataFrame, context_history: pd.DataFrame) -
     result = {"benchmarks": {}, "qqq_cash_excess_1y_pct": None}
     ndx = data["Close"]
     for column, label in labels.items():
-        benchmark = aligned.get(column, pd.Series(index=data.index, dtype=float))
-        common = pd.concat([ndx.rename("ndx"), benchmark.rename("benchmark")], axis=1).dropna()
+        benchmark = aligned[column]
         values = {}
         for window, sessions in windows.items():
-            sample = common.iloc[-sessions - 1 :]
+            start = -sessions - 1
+            if len(benchmark) <= sessions or not (benchmark.iloc[start] > 0 and benchmark.iloc[-1] > 0):
+                values[window] = None
+                continue
             values[window] = _round_optional(
-                ((sample.ndx.iloc[-1] / sample.ndx.iloc[0]) - (sample.benchmark.iloc[-1] / sample.benchmark.iloc[0])) * 100
-            ) if len(sample) > sessions else None
-        result["benchmarks"][column] = {"label": label, "excess_return_pct": values}
-    qqq = aligned.get("QQQ", pd.Series(index=data.index, dtype=float)).dropna()
-    bill = aligned.get("Treasury3M", pd.Series(index=data.index, dtype=float)).reindex(qqq.index).ffill()
-    if len(qqq) > 252 and bill.iloc[-252:].notna().any():
+                ((ndx.iloc[-1] / ndx.iloc[start]) - (benchmark.iloc[-1] / benchmark.iloc[start])) * 100
+            )
+        last = benchmark.last_valid_index()
+        result["benchmarks"][column] = {
+            "label": label, "excess_return_pct": values, "as_of": last.date().isoformat() if last else None,
+        }
+    qqq = aligned["QQQ"]
+    bill = aligned["Treasury3M"].ffill(limit=5).tail(252)
+    if len(qqq) > 252 and qqq.iloc[-253] > 0 and qqq.iloc[-1] > 0 and bill.notna().all():
         qqq_return = qqq.iloc[-1] / qqq.iloc[-253] - 1
-        cash_return = (1 + bill.iloc[-252:].ffill().mean() / 100) ** (252 / 252) - 1
-        result["qqq_cash_excess_1y_pct"] = _round_optional((qqq_return - cash_return) * 100)
+        result["qqq_cash_excess_1y_pct"] = _round_optional(qqq_return * 100 - bill.mean())
     result["method"] = (
-        "各资产同日收盘、同窗口总收益之差；QQQ/现金以13周国库券年化收益率近似；"
-        "Yahoo指数不可用时，标普500与罗素2000分别使用SPY、IWM价格型ETF代理"
+        "以纳指100交易日对齐起止收盘，缺失端点留空。指数采用价格收益，QQQ 采用复权收益；"
+        "现金以13周国库券年化报价均值近似，缺口最多沿用5个交易日"
     )
     return result
 
@@ -991,15 +1133,13 @@ def enrich_breadth_context(data: pd.DataFrame, history: pd.DataFrame, context: d
     breadth = context.get("breadth")
     if not breadth:
         return
-    series = history.get("BreadthEMA200Pct", pd.Series(dtype=float)).dropna()
-    breadth["acceleration_5d_pct_points"] = _round_optional(
-        float(series.iloc[-1] - series.iloc[-6]) if len(series) >= 6 else None
+    series = history.get("BreadthEMA200Pct", pd.Series(dtype=float)).reindex(data.index)
+    breadth["acceleration_5d_pct_points"] = _round_optional(series.diff(5).iloc[-1])
+    change = series.diff(20).iloc[-1]
+    breadth["price_breadth_divergence_20d"] = (
+        bool(data["Close"].iloc[-1] > data["Close"].iloc[-21] and change < 0)
+        if pd.notna(change) else None
     )
-    breadth["price_breadth_divergence_20d"] = None
-    if len(series) >= 21 and len(data) >= 21:
-        breadth["price_breadth_divergence_20d"] = bool(
-            data["Close"].pct_change(20).iloc[-1] > 0 and series.diff(20).iloc[-1] < 0
-        )
 
 
 def calculate_risk_dashboard(data: pd.DataFrame) -> dict:
@@ -1119,14 +1259,17 @@ def build_data_quality(data: pd.DataFrame, context: dict) -> dict:
     freshness_points = {"正常": 20, "延迟": 10, "严重过期": 0}.get(
         build_freshness(data)["status"], 0
     )
-    provisional_share = data["Is_Provisional"].astype(bool).mean()
-    authority_points = 20 * (1 - min(1, provisional_share * 20))
+    audit = context.get("calibration") or {}
+    pending = int(data.tail(30)["Is_Provisional"].sum())
+    authority_points = max(0, 20 - 4 * pending)
     critical = ["Close", "EMA50", "EMA200", "RSI14", "Volatility20_Pct"]
     completeness_points = float(data[critical].tail(252).notna().mean().mean() * 20)
     context_items = [context.get(key) for key in ("vxn", "treasury10y", "breadth")]
     context_points = sum(1 for item in context_items if item and item.get("freshness") != "过期") / 3 * 20
-    difference = (context.get("calibration") or {}).get("max_abs_diff_pct")
+    difference = audit.get("max_abs_diff_pct")
     consistency_points = 20 if difference is None else 20 * (1 - min(1, difference / 1.0))
+    if not audit.get("fred_through"):
+        consistency_points = 0
     components = {
         "行情新鲜度": freshness_points,
         "权威来源": authority_points,
@@ -1139,7 +1282,11 @@ def build_data_quality(data: pd.DataFrame, context: dict) -> dict:
         "score": score,
         "grade": "A" if score >= 90 else "B" if score >= 80 else "C" if score >= 70 else "D",
         "components": {key: round(value, 1) for key, value in components.items()},
-        "warnings": [key for key, value in components.items() if value < 16],
+        "warnings": [key for key, value in components.items() if value < 16]
+        + ([f"{pending} 个近期收盘待校准"] if pending else [])
+        + (["当日宽度不足，评分按中性处理"] if not context.get("breadth") else [])
+        + [f"{item['label']}未更新" for item in context.get("relative_strength", {}).get("benchmarks", {}).values()
+           if item.get("as_of") != data.index[-1].date().isoformat()],
         "methodology_version": METHODOLOGY_VERSION,
     }
 
@@ -1147,7 +1294,7 @@ def build_data_quality(data: pd.DataFrame, context: dict) -> dict:
 def build_composite_score(data: pd.DataFrame, context: dict, risk: dict) -> dict:
     latest = data.iloc[-1]
     breadth = context.get("breadth") or {}
-    vxn = (context.get("vxn") or {}).get("value")
+    vxn = (context.get("vxn") or {}).get("value") if (context.get("vxn") or {}).get("freshness") != "过期" else None
     trend = _bounded(50 + (25 if latest.Close > latest.EMA200 else -25) + (15 if latest.EMA50 > latest.EMA200 else -15) + latest.Distance_EMA200_Pct)
     momentum = _bounded(50 + (latest.RSI14 - 50) * 0.6 + latest.ROC20_Pct * 1.5 + np.sign(latest.MACD_Histogram) * 10)
     breadth_values = [breadth.get(key) for key in ("above_ema20_pct", "above_ema50_pct", "above_ema200_pct")]
@@ -1193,7 +1340,7 @@ def build_alert(snapshot: dict) -> dict:
         level = "重要"
         reasons.append(snapshot["status_detail"])
     context = snapshot.get("context", {})
-    vxn = (context.get("vxn") or {}).get("value")
+    vxn = (context.get("vxn") or {}).get("value") if (context.get("vxn") or {}).get("freshness") != "过期" else None
     breadth = (context.get("breadth") or {}).get("above_ema200_pct")
     calibration_diff = (context.get("calibration") or {}).get("max_abs_diff_pct")
     if vxn is not None and vxn >= thresholds["vxn"]:
@@ -1438,7 +1585,7 @@ def build_analysis_framework(snapshot: dict) -> dict:
     ]
     evidence = [item for item in evidence if item["value"] is not None]
     contradictions = []
-    if snapshot.get("daily_return_pct", 0) > 0 and breadth.get("acceleration_5d_pct_points", 0) < 0:
+    if snapshot.get("daily_return_pct", 0) > 0 and (breadth.get("acceleration_5d_pct_points") or 0) < 0:
         contradictions.append("指数上涨但 EMA200 市场宽度五日变化转弱")
     if snapshot.get("status") == "多头趋势" and snapshot.get("drawdown_pct", 0) < -10:
         contradictions.append("长期均线仍偏多，但价格尚处于较深历史回撤")
@@ -1473,10 +1620,10 @@ def request_ai_analysis(snapshot: dict) -> tuple[str, str, str | None, str | Non
         for attempt in range(2):
             with urllib.request.urlopen(request, timeout=120) as response:
                 result = json.load(response)
-            choice = result["choices"][0]
-            message = choice["message"]
+            choice = (result.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
             raw = (message.get("content") or "").strip()
-            if raw:
+            if raw and choice.get("finish_reason") != "length":
                 text = parse_and_validate_ai_analysis(raw, snapshot)
                 return text, provider, model, None
             usage = result.get("usage") or {}
@@ -1485,11 +1632,18 @@ def request_ai_analysis(snapshot: dict) -> tuple[str, str, str | None, str | Non
                 f"reasoning_chars={len(message.get('reasoning_content') or '')}, "
                 f"completion_tokens={usage.get('completion_tokens', 'unknown')}"
             )
-            print(f"⚠️ {provider} 第 {attempt + 1} 次响应正文为空（{empty_detail}）")
-        raise RuntimeError(f"{provider} 连续两次响应正文为空（{empty_detail}）")
-    except (OSError, urllib.error.HTTPError, ValueError, KeyError, RuntimeError) as error:
-        print(f"⚠️ AI 分析不可用，改用规则分析: {error}")
-        return deterministic_analysis(snapshot), "规则分析（AI 回退）", model, str(error)[:300]
+            print(f"⚠️ {provider} 第 {attempt + 1} 次响应正文为空或截断（{empty_detail}）")
+        raise RuntimeError("连续两次正文为空或截断")
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError, IndexError, AttributeError) as error:
+        reason = "响应格式或事实校验未通过"
+        if isinstance(error, urllib.error.HTTPError):
+            reason = f"HTTP {error.code}"
+        elif isinstance(error, OSError):
+            reason = "连接失败或超时"
+        elif isinstance(error, RuntimeError):
+            reason = "连续两次正文为空或截断"
+        print(f"⚠️ {provider} {reason}，改用规则分析")
+        return deterministic_analysis(snapshot), "规则分析（AI 回退）", model, reason
 
 
 def export_data(
@@ -1608,14 +1762,14 @@ def export_data(
         json.dumps(sorted(history, key=lambda item: item["market_date"]), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    aligned = context_history.reindex(data.index).ffill(limit=5) if not context_history.empty else pd.DataFrame(index=data.index)
+    aligned = context_history.reindex(data.index)
     for key, column in (("vxn", "VXN"), ("treasury10y", "Treasury10Y")):
         item = context.get(key) or {}
         date = pd.Timestamp(item["as_of"]) if item.get("as_of") else None
         if date is not None and date in aligned.index:
             aligned.at[date, column] = item["value"]
     ndx_returns = data["Close"].pct_change()
-    vxn_changes = aligned.get("VXN", pd.Series(index=data.index, dtype=float)).pct_change()
+    vxn_changes = aligned.get("VXN", pd.Series(index=data.index, dtype=float)).pct_change(fill_method=None)
     correlation = ndx_returns.rolling(60).corr(vxn_changes)
     breadth_change20 = aligned.get(
         "BreadthEMA200Pct", pd.Series(index=data.index, dtype=float)
@@ -1742,7 +1896,7 @@ def send_email(snapshot: dict, analysis: dict) -> None:
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
         server.login(sender, password)
         server.send_message(message)
-    print(f"✅ 邮件已发送至 {receiver}")
+    print("✅ 日报已提交给邮件服务器")
 
 
 def job(
@@ -1753,28 +1907,23 @@ def job(
     scheduled_email: bool = False,
 ) -> bool:
     old_date = previous_market_date()
-    print(f"正在更新 {MARKET_NAME} ({TICKER})：历史基准 + Yahoo 最新交易日...")
-    data = calculate_indicators(download_history(refresh_fred=refresh_fred), advanced=True)
-    validate_history(data)
-    freshness = build_freshness(data)
-    latest_date = data.index[-1].date()
+    print(f"正在更新 {MARKET_NAME} ({TICKER})，逐日核对 FRED 权威收盘...")
+    prices = download_history(refresh_fred=refresh_fred)
+    validate_history(prices)
+    freshness = build_freshness(prices)
+    latest_date = prices.index[-1].date()
+    if old_date and latest_date < old_date:
+        raise RuntimeError("行情日期倒退，保留旧版数据")
     has_new_market_day = old_date is None or latest_date > old_date
-    if scheduled_email and last_scheduled_email_date() == latest_date.isoformat():
-        if freshness["status"] == "严重过期":
-            raise RuntimeError(f"定时任务连续未取得新行情，最新仍为 {latest_date}")
-        write_health(
-            data={"status": freshness["status"], "market_date": latest_date.isoformat()},
-            email={"status": "已发送", "market_date": latest_date.isoformat()},
-        )
-        print(f"{latest_date} 的定时日报已经发送，跳过重复邮件")
-        return False
+    if freshness["lag_sessions"]:
+        raise RuntimeError(f"连续未取得新行情，期望 {freshness['expected_market_date']}，实际 {latest_date}，暂停旧日报")
+    if scheduled_email and (last_scheduled_email_date() or "") >= latest_date.isoformat():
+        send_mail = False
+        print(f"{latest_date} 的日报已发送，仅校准数据")
     if not force and not scheduled_email and not has_new_market_day:
-        print(
-            f"没有新的交易日数据（最新 {latest_date}，新鲜度：{freshness['status']}），跳过日报和提交"
-        )
-        return False
-
-    context_history, context = build_market_context(refresh_fred=refresh_fred)
+        send_mail = False
+    data = calculate_indicators(prices, advanced=True)
+    context_history, context = build_market_context(refresh_fred=refresh_fred, market_date=latest_date, market_index=data.index)
     context = annotate_context_freshness(context, latest_date)
     context_history = record_context_history(context_history, context)
     enrich_breadth_context(data, context_history, context)
@@ -1790,11 +1939,17 @@ def job(
         if WEB_ANALYSIS_PATH.exists()
         else {}
     )
+    analysis_inputs = {
+        "facts": _snapshot_fact_values(snapshot), "provenance": snapshot["provenance"],
+        "quality": snapshot["data_quality"], "alert": snapshot["alert"],
+        "breadth": context.get("breadth"), "relative_strength": context["relative_strength"],
+    }
+    input_id = hashlib.sha256(json.dumps(analysis_inputs, sort_keys=True, allow_nan=False).encode()).hexdigest()
     reused_analysis = (
-        not os.getenv("OPENAI_API_KEY")
+        previous_analysis.get("input_id") == input_id
         and previous_analysis.get("market_date") == snapshot["market_date"]
         and bool(previous_analysis.get("text"))
-        and previous_analysis.get("fact_validation") in {"passed", "deterministic"}
+        and (not os.getenv("OPENAI_API_KEY") or (not force and previous_analysis.get("fact_validation") == "passed"))
     )
     if reused_analysis:
         text = previous_analysis["text"]
@@ -1804,6 +1959,7 @@ def job(
     else:
         text, source, model, analysis_error = request_ai_analysis(snapshot)
     analysis = {
+        "input_id": input_id,
         "market_date": snapshot["market_date"],
         "generated_at": previous_analysis["generated_at"]
         if reused_analysis
@@ -1826,6 +1982,9 @@ def job(
     if send_mail:
         health_updates["email"] = {"status": "待发送", "market_date": snapshot["market_date"]}
     write_health(**health_updates)
+    if os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("data_ready=true", file=output)
     print(f"✅ 已更新至 {latest_date}，共 {len(data)} 个交易日")
     if send_mail:
         try:
@@ -1836,6 +1995,8 @@ def job(
         except Exception as error:
             write_health(email={"status": "失败", "market_date": snapshot["market_date"], "error_type": type(error).__name__})
             raise
+    if (context.get("calibration") or {}).get("pending_rows", 0) >= 3:
+        raise RuntimeError("已有至少 3 个交易日未获 FRED 校准，已保留临时收盘，请检查数据源")
     return True
 
 

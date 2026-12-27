@@ -19,11 +19,10 @@ on:
 
 concurrency:
   group: github-pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -49,6 +48,8 @@ jobs:
           NEXT_PUBLIC_BASE_PATH: /nasdaq-monitor
         run: pnpm run build:pages
       - run: pnpm run test:pages
+      - name: Mark this build
+        run: echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > out/build-id.txt
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v6
       - name: Upload GitHub Pages artifact
@@ -74,12 +75,23 @@ jobs:
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
-          curl --fail --silent --show-error --output /dev/null --retry 5 --retry-delay 3 --max-time 30 "${PAGE_URL}"
-          curl --fail --silent --show-error --output /dev/null --retry 5 --retry-delay 3 --max-time 30 "${PAGE_URL%/}/data/nasdaq100.json"
+          curl -fsSL --output /dev/null --retry 4 --retry-delay 3 --max-time 30 "${PAGE_URL}"
+          for attempt in {1..8}; do
+            version="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            if [[ "$(curl -fsSL --max-time 10 "${PAGE_URL%/}/build-id.txt?v=$version-$attempt")" == "$version" ]] &&
+               curl -fsSL --max-time 10 "${PAGE_URL%/}/data/health.json?v=$version-$attempt" -o health.json &&
+               curl -fsSL --max-time 35 "${PAGE_URL%/}/data/nasdaq100.json?v=$version-$attempt" -o market.json &&
+               jq -e --slurpfile health health.json '.latest_date != null and .latest_date == $health[0].data.market_date and .series[-1].date == .latest_date' market.json; then
+              exit 0
+            fi
+            sleep 8
+          done
+          echo "::error::Pages 健康记录和本次构建不一致"
+          exit 1
 
   notify-failure:
     needs: [build, deploy]
-    if: ${{ always() && (needs.build.result == 'failure' || needs.deploy.result == 'failure') }}
+    if: ${{ always() && github.event_name == 'schedule' && (needs.build.result == 'failure' || needs.deploy.result == 'failure') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -14,8 +14,9 @@ test("GitHub Pages output uses the repository base path and ships data", async (
 
   assert.match(index, /\/nasdaq-monitor\/favicon\.svg/);
   assert.match(script, /\/nasdaq-monitor/);
-  assert.match(appScripts, /funds\.html\?sector=/);
-  assert.match(appScripts, /fund\.html\?code=/);
+  // Webpack may leave the basePath ternary in the bundle instead of folding it.
+  assert.ok(/\/funds(?:\.html|\$\{\w+\?"\.html":""\})\?sector=/.test(appScripts), "Missing sector → funds link");
+  assert.ok(/\/fund(?:\.html|\$\{\w+\?"\.html":""\})\?code=/.test(appScripts), "Missing funds → fund link");
   await assert.doesNotReject(() => readFile(new URL("data/nasdaq100.json", output)));
   await assert.doesNotReject(() => readFile(new URL("sectors.html", output)));
   await assert.doesNotReject(() => readFile(new URL("funds.html", output)));

@@ -104,8 +104,8 @@ type Summary = {
     vxn: { value: number; as_of: string; source: string; freshness?: string; age_days?: number } | null;
     treasury10y: { value: number; as_of: string; source: string; freshness?: string; age_days?: number } | null;
     breadth: { above_ema20_pct?: number; above_ema50_pct?: number; above_ema200_pct: number; above_ema200_count: number | null; sample_size: number | null; new_high20_count?: number; new_low20_count?: number; acceleration_5d_pct_points?: number | null; price_breadth_divergence_20d?: boolean | null; concentration?: { top10_market_cap_share_pct: number; top10_daily_contribution_proxy_pct: number; members: string[]; method: string }; constituent_history?: string; as_of: string; source: string; freshness?: string; age_days?: number } | null;
-    relative_strength: { benchmarks: Record<string, { label: string; excess_return_pct: Record<string, number | null> }>; qqq_cash_excess_1y_pct: number | null; method: string };
-    calibration?: { checked_at: string; corrected_rows: number; pending_rows: number; max_abs_diff_pct: number | null; max_diff_date: string | null } | null;
+    relative_strength: { benchmarks: Record<string, { label: string; as_of?: string | null; excess_return_pct: Record<string, number | null> }>; qqq_cash_excess_1y_pct: number | null; method: string };
+    calibration?: { checked_at: string; status?: string; fred_through?: string; supplemental_rows?: number; missing_rows?: number; corrected_rows: number; pending_rows: number; max_abs_diff_pct: number | null; max_diff_date: string | null } | null;
   };
 };
 
@@ -170,6 +170,10 @@ function signed(value: number | null | undefined, suffix = "%") {
 
 function number(value: number | null | undefined) {
   return value == null ? "—" : value.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+}
+
+function percent(value: number | null | undefined) {
+  return value == null ? "—" : `${number(value)}%`;
 }
 
 function tone(value: number | null | undefined) {
@@ -667,7 +671,7 @@ function MacdChart({ points }: { points: Point[] }) {
         let started = false;
         points.forEach((point, index) => {
           const value = point[field];
-          if (value == null) return;
+          if (value == null) { started = false; return; }
           if (started) context.lineTo(x(index), y(value));
           else context.moveTo(x(index), y(value));
           started = true;
@@ -732,7 +736,7 @@ function ContextIndicatorChart({
       let started = false;
       points.forEach((point, index) => {
         const value = point[field];
-        if (value == null) return;
+        if (value == null) { started = false; return; }
         if (!started) context.moveTo(x(index), y(value));
         else context.lineTo(x(index), y(value));
         started = true;
@@ -793,7 +797,7 @@ function BenchmarkChart({ points, ndx, visibility }: { points: ContextPoint[]; n
       series.forEach(({ key, values: normalized }) => {
         context.strokeStyle = benchmarkMeta[key].color; context.lineWidth = key === "ndx" ? 2 : 1.4; context.beginPath();
         let started = false;
-        normalized.forEach((value, index) => { if (value == null) return; if (started) context.lineTo(x(index), y(value)); else context.moveTo(x(index), y(value)); started = true; });
+        normalized.forEach((value, index) => { if (value == null) { started = false; return; } if (started) context.lineTo(x(index), y(value)); else context.moveTo(x(index), y(value)); started = true; });
         context.stroke();
       });
     };
@@ -820,6 +824,7 @@ export default function Home() {
   const [context, setContext] = useState<ContextData | null>(null);
   const [analysisHistory, setAnalysisHistory] = useState<Analysis[]>([]);
   const [health, setHealth] = useState<Health | null>(null);
+  const [overdue, setOverdue] = useState(false);
   const [range, setRange] = useState<keyof typeof ranges>(() => savedRange("priceRange", "5年"));
   const [logScale, setLogScale] = useState(() => savedScale("priceScale"));
   const [trendRange, setTrendRange] = useState<keyof typeof ranges>(() => savedRange("trendRange", "全部"));
@@ -859,6 +864,11 @@ export default function Home() {
       fetch(assetPath("/data/health.json"), { cache: "no-store" }).then((response) => response.json()),
     ])
       .then(([marketData, analysisData, contextData, historyData, healthData]) => {
+        if ([analysisData.market_date, contextData.series.at(-1)?.date, healthData.data?.market_date]
+          .some((date) => date !== marketData.latest_date)) {
+          throw new Error("网页数据正在同步，请稍后刷新。");
+        }
+        setOverdue(Date.now() - Date.parse(healthData.checked_at) > 4 * 86400000);
         setMarket(marketData);
         setAnalysis(analysisData);
         setContext(contextData);
@@ -894,6 +904,9 @@ export default function Home() {
   }
 
   const summary = market.summary;
+  const audit = summary.context.calibration;
+  const marketStatus = overdue ? "更新超时" : summary.freshness.status;
+  const divergence = summary.context.breadth?.price_breadth_divergence_20d;
   const robustTrend = summary.robust_log_trend;
   const asofTrend = summary.asof_robust_log_trend;
   const stability = summary.trend_model_stability;
@@ -918,14 +931,16 @@ export default function Home() {
     <main>
       <header className="topbar">
         <div className="brand"><span className="brand-mark">N</span><div><strong>NDX SIGNAL DESK</strong><small>NASDAQ-100 MARKET INTELLIGENCE</small></div></div>
-        <div className="market-stamp"><span className={`live-dot ${summary.freshness.status !== "正常" ? "warn" : ""}`} />数据截至 {summary.market_date}<span>·</span>{summary.freshness.status}<span className={`alert-chip ${summary.alert.code}`}>{summary.alert.level}</span></div>
+        <div className="market-stamp"><span className={`live-dot ${marketStatus !== "正常" ? "warn" : ""}`} />数据截至 {summary.market_date}<span>·</span>{marketStatus}<span className={`alert-chip ${summary.alert.code}`}>{summary.alert.level}</span></div>
         <nav className="top-actions"><a className="download" href={assetPath(`/sectors${basePath ? ".html" : ""}`)}>持仓板块</a><a className="download" href={assetPath("/data/nasdaq100_daily_data.csv")} download>下载完整 CSV</a></nav>
       </header>
 
       <div className="dashboard">
         <section className="hero panel">
           <div>
-            <div className="eyebrow">NASDAQ-100 · ^NDX</div>
+            <div className="eyebrow">NASDAQ-100 · ^NDX · {summary.market_date}</div>
+            {overdue && <div className="ai-error" role="alert">已超过 4 天没有更新检查，以下为上次保存的数据。</div>}
+            {audit?.status && audit.status !== "已校准" && <div className="ai-error" role="status">FRED {audit.status} · 近期 {audit.pending_rows} 个交易日待校准</div>}
             <div className="headline"><h1>{number(summary.close)}</h1><span className={tone(summary.daily_return_pct)}>{signed(summary.daily_return_pct)}</span></div>
             <p>{summary.status_detail}</p>
           </div>
@@ -947,7 +962,7 @@ export default function Home() {
           <div><span>数据口径</span><strong>{summary.provenance.latest_source}{summary.provenance.latest_is_provisional ? " · 临时" : " · 权威"}</strong><small>FRED 校准至 {summary.provenance.authoritative_through}</small></div>
           <div><span>VXN</span><strong>{number(summary.context.vxn?.value)}</strong><small>{summary.context.vxn?.as_of ?? "暂无数据"} · {summary.context.vxn?.source ?? "—"} · {summary.context.vxn?.freshness ?? "—"}</small></div>
           <div><span>10年期美债</span><strong>{summary.context.treasury10y ? `${number(summary.context.treasury10y.value)}%` : "—"}</strong><small>{summary.context.treasury10y?.as_of ?? "暂无数据"} · {summary.context.treasury10y?.source ?? "—"} · {summary.context.treasury10y?.freshness ?? "—"}</small></div>
-          <div><span>成分股站上 EMA200</span><strong>{summary.context.breadth ? `${number(summary.context.breadth.above_ema200_pct)}%` : "待首次成功计算"}</strong><small>{summary.context.breadth ? `${summary.context.breadth.above_ema200_count == null ? summary.context.breadth.source : `${summary.context.breadth.above_ema200_count}/${summary.context.breadth.sample_size}`} · ${summary.context.breadth.as_of} · ${summary.context.breadth.freshness ?? "—"}` : "Nasdaq 名单 + Yahoo 日线"}</small></div>
+          <div><span>成分股站上 EMA200</span><strong>{summary.context.breadth ? `${number(summary.context.breadth.above_ema200_pct)}%` : "当日暂无数据"}</strong><small>{summary.context.breadth ? `${summary.context.breadth.above_ema200_count == null ? summary.context.breadth.source : `${summary.context.breadth.above_ema200_count}/${summary.context.breadth.sample_size}`} · ${summary.context.breadth.as_of} · ${summary.context.breadth.freshness ?? "—"}` : "Nasdaq 名单 + Yahoo 日线"}</small></div>
         </section>
 
         <section className="professional-overview panel">
@@ -1061,16 +1076,16 @@ export default function Home() {
           <div className="section-head"><div><span className="eyebrow">MARKET CONTEXT</span><h2>市场环境历史联动</h2></div><span className="row-count">与所选价格区间同步</span></div>
           <div className="risk-grid">
             <article><div><span>VXN 波动率预期</span><strong>{number(summary.context.vxn?.value)}</strong></div><ContextIndicatorChart points={visibleContext} field="vxn" color="#fb7185" label="VXN 历史走势" /></article>
-            <article><div><span>美国10年期收益率</span><strong>{number(summary.context.treasury10y?.value)}%</strong></div><ContextIndicatorChart points={visibleContext} field="treasury10y" color="#f59e0b" label="美国10年期国债收益率历史走势" /></article>
+            <article><div><span>美国10年期收益率</span><strong>{percent(summary.context.treasury10y?.value)}</strong></div><ContextIndicatorChart points={visibleContext} field="treasury10y" color="#f59e0b" label="美国10年期国债收益率历史走势" /></article>
             <article><div><span>NDX/VXN 60日相关性</span><strong>{signed(visibleContext.at(-1)?.ndx_vxn_corr60, "")}</strong></div><ContextIndicatorChart points={visibleContext} field="ndx_vxn_corr60" color="#22d3ee" label="NASDAQ-100 收益与 VXN 变化的60日滚动相关性" reference={0} /></article>
           </div>
           <div className="risk-grid">
-            <article><div><span>站上 EMA20</span><strong>{number(summary.context.breadth?.above_ema20_pct)}%</strong></div><ContextIndicatorChart points={visibleContext} field="breadth_ema20_pct" color="#22d3ee" label="成分股站上 EMA20 比例" reference={50} /></article>
-            <article><div><span>站上 EMA50</span><strong>{number(summary.context.breadth?.above_ema50_pct)}%</strong></div><ContextIndicatorChart points={visibleContext} field="breadth_ema50_pct" color="#a78bfa" label="成分股站上 EMA50 比例" reference={50} /></article>
-            <article><div><span>站上 EMA200</span><strong>{number(summary.context.breadth?.above_ema200_pct)}%</strong></div><ContextIndicatorChart points={visibleContext} field="breadth_ema200_pct" color="#34d399" label="成分股站上 EMA200 比例" reference={50} /></article>
+            <article><div><span>站上 EMA20</span><strong>{percent(summary.context.breadth?.above_ema20_pct)}</strong></div><ContextIndicatorChart points={visibleContext} field="breadth_ema20_pct" color="#22d3ee" label="成分股站上 EMA20 比例" reference={50} /></article>
+            <article><div><span>站上 EMA50</span><strong>{percent(summary.context.breadth?.above_ema50_pct)}</strong></div><ContextIndicatorChart points={visibleContext} field="breadth_ema50_pct" color="#a78bfa" label="成分股站上 EMA50 比例" reference={50} /></article>
+            <article><div><span>站上 EMA200</span><strong>{percent(summary.context.breadth?.above_ema200_pct)}</strong></div><ContextIndicatorChart points={visibleContext} field="breadth_ema200_pct" color="#34d399" label="成分股站上 EMA200 比例" reference={50} /></article>
           </div>
-          <div className="breadth-detail"><p><span>20日新高 / 新低</span><strong>{summary.context.breadth?.new_high20_count ?? "—"} / {summary.context.breadth?.new_low20_count ?? "—"}</strong></p><p><span>EMA200宽度五日加速度</span><strong className={tone(summary.context.breadth?.acceleration_5d_pct_points)}>{signed(summary.context.breadth?.acceleration_5d_pct_points, "点")}</strong></p><p><span>价格/宽度20日背离</span><strong>{summary.context.breadth?.price_breadth_divergence_20d ? "是" : "否"}</strong></p><p><span>前十大市值占比代理</span><strong>{number(summary.context.breadth?.concentration?.top10_market_cap_share_pct)}%</strong><small>当日贡献代理 {signed(summary.context.breadth?.concentration?.top10_daily_contribution_proxy_pct)}</small></p></div>
-          <p className="method-note">市场宽度从功能启用日起按当时成分名单逐日积累，不用今天的成分股回填过去。前十大数据是当前普通市值权重代理，并非 Nasdaq 官方修正指数权重；因此只用于集中度观察。</p>
+          <div className="breadth-detail"><p><span>20日新高 / 新低</span><strong>{summary.context.breadth?.new_high20_count ?? "—"} / {summary.context.breadth?.new_low20_count ?? "—"}</strong></p><p><span>EMA200宽度五日加速度</span><strong className={tone(summary.context.breadth?.acceleration_5d_pct_points)}>{signed(summary.context.breadth?.acceleration_5d_pct_points, "点")}</strong></p><p><span>价格/宽度20日背离</span><strong>{divergence == null ? "—" : divergence ? "是" : "否"}</strong></p><p><span>前十大市值占比代理</span><strong>{percent(summary.context.breadth?.concentration?.top10_market_cap_share_pct)}</strong><small>当日贡献代理 {signed(summary.context.breadth?.concentration?.top10_daily_contribution_proxy_pct)}</small></p></div>
+          <p className="method-note">按各交易日的 Nasdaq 成分名单计算。须有至少 80 只成分股同时具备当日收盘及 200 日行情，样本不足留空。前十大贡献按普通市值估算，仅用于集中度观察。</p>
           <p className="method-note">相关性使用日收益与 VXN 日变化的 60 个交易日窗口；仅描述同期关系，不代表因果。</p>
         </section>
 
@@ -1078,7 +1093,7 @@ export default function Home() {
           <div className="section-head"><div><span className="eyebrow">RELATIVE STRENGTH</span><h2>跨市场相对强弱</h2></div><span className="source-chip">区间起点 = 100</span></div>
           <div className="indicator-picker">{(Object.keys(benchmarkMeta) as BenchmarkKey[]).map((key) => <button key={key} aria-pressed={benchmarkVisibility[key]} onClick={() => setBenchmarkVisibility((value) => ({ ...value, [key]: !value[key] }))}><i style={{ background: benchmarkMeta[key].color }} />{benchmarkMeta[key].label}</button>)}</div>
           <BenchmarkChart points={visibleContext} ndx={visiblePoints} visibility={benchmarkVisibility} />
-          <div className="relative-cards">{Object.entries(summary.context.relative_strength.benchmarks).map(([key, item]) => <p key={key}><span>{item.label} · NDX超额</span><strong className={tone(item.excess_return_pct["1年"])}>{signed(item.excess_return_pct["1年"])}</strong><small>3个月 {signed(item.excess_return_pct["3个月"])} · 3年 {signed(item.excess_return_pct["3年"])}</small></p>)}<p><span>QQQ 相对现金</span><strong className={tone(summary.context.relative_strength.qqq_cash_excess_1y_pct)}>{signed(summary.context.relative_strength.qqq_cash_excess_1y_pct)}</strong><small>近1年 · 现金以13周国库券近似</small></p></div>
+          <div className="relative-cards">{Object.entries(summary.context.relative_strength.benchmarks).map(([key, item]) => <p key={key}><span>{item.label} · 1年超额</span><strong className={tone(item.excess_return_pct["1年"])}>{signed(item.excess_return_pct["1年"])}</strong>{item.as_of !== undefined && item.as_of !== summary.market_date && <small>基准截至 {item.as_of ?? "暂无数据"}</small>}<small>3个月 {signed(item.excess_return_pct["3个月"])} · 3年 {signed(item.excess_return_pct["3年"])}</small></p>)}<p><span>QQQ 相对现金</span><strong className={tone(summary.context.relative_strength.qqq_cash_excess_1y_pct)}>{signed(summary.context.relative_strength.qqq_cash_excess_1y_pct)}</strong><small>近1年 · 现金以13周国库券近似</small></p></div>
           <p className="method-note">{summary.context.relative_strength.method}。等权指数相对市值加权指数可辅助观察上涨是否过度集中。</p>
         </section>
 
@@ -1118,8 +1133,21 @@ export default function Home() {
         </section>
 
         <section className="audit-panel panel">
-          <div><span className="eyebrow">DATA AUDIT</span><h2>权威数据校准</h2></div>
-          {summary.context.calibration ? <div className="audit-grid"><p><span>本次校准行数</span><strong>{summary.context.calibration.corrected_rows}</strong></p><p><span>仍待权威发布</span><strong>{summary.context.calibration.pending_rows}</strong></p><p><span>最大临时偏差</span><strong>{summary.context.calibration.max_abs_diff_pct == null ? "—" : `${summary.context.calibration.max_abs_diff_pct.toFixed(4)}%`}</strong></p><p><span>最大偏差日期</span><strong>{summary.context.calibration.max_diff_date ?? "—"}</strong></p></div> : <p className="method-note">等待下一次周度 FRED 权威校准后生成差异审计。</p>}
+          <div>
+            <span className="eyebrow">DATA AUDIT</span><h2>权威数据校准</h2>
+            {audit && <p className="method-note">{audit.status ?? "历史记录"} · {new Date(audit.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}（北京）</p>}
+            <p className="method-note">历史补值指 FRED 未提供的早期交易日，单独标为 Yahoo，不计入近期待校准天数。</p>
+          </div>
+          {audit ? <div className="audit-grid">
+            <p><span>FRED 正式值截至</span><strong>{summary.provenance.authoritative_through}</strong></p>
+            <p><span>本次转为正式值</span><strong>{audit.corrected_rows} 日</strong></p>
+            <p><span>近期待校准</span><strong>{audit.pending_rows} 日</strong></p>
+            <p><span>交易日缺口</span><strong>{audit.missing_rows ?? "—"}</strong></p>
+            <p><span>历史 Yahoo 补值</span><strong>{audit.supplemental_rows ?? "—"}</strong></p>
+            <p><span>最大临时偏差</span><strong>{audit.max_abs_diff_pct == null ? "—" : `${audit.max_abs_diff_pct.toFixed(4)}%`}</strong></p>
+            <p><span>最大偏差日期</span><strong>{audit.max_diff_date ?? "—"}</strong></p>
+            <p><span>本次 FRED 返回至</span><strong>{audit.fred_through ?? "—"}</strong></p>
+          </div> : <p className="method-note">等待下一次 FRED 校准。</p>}
           <div className="quality-components">{Object.entries(summary.data_quality.components).map(([label, value]) => <p key={label}><span>{label}</span><strong>{number(value)} / 20</strong></p>)}</div>
         </section>
 
@@ -1142,7 +1170,7 @@ export default function Home() {
 
         <section className="health-panel panel">
           <div className="section-head"><div><span className="eyebrow">SYSTEM HEALTH</span><h2>自动化运行状态</h2></div><span className="source-chip">{health ? new Date(health.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "—"}</span></div>
-          <div className="health-grid"><p><span>行情</span><strong>{health?.data?.status ?? "—"}</strong><small>{health?.data?.market_date ?? "—"}</small></p><p><span>AI</span><strong>{health?.ai?.status ?? "—"}</strong><small>{health?.ai?.error ?? health?.ai?.source ?? "—"}</small></p><p><span>邮件</span><strong>{health?.email?.status ?? "—"}</strong><small>{health?.email?.market_date ?? "—"}</small></p><p><span>告警阈值</span><strong>VXN {summary.alert.thresholds.vxn} · 宽度 {summary.alert.thresholds.breadth}%</strong><small>波动 {summary.alert.thresholds.volatility}% · EMA ±{summary.alert.thresholds.ema_distance}%</small></p></div>
+          <div className="health-grid"><p><span>行情</span><strong>{marketStatus}</strong><small>{health?.data?.market_date ?? "—"}</small></p><p><span>AI</span><strong>{health?.ai?.status ?? "—"}</strong><small>{health?.ai?.error ?? health?.ai?.source ?? "—"}</small></p><p><span>邮件</span><strong>{health?.email?.status ?? "—"}</strong><small>{health?.email?.market_date ?? "—"}</small></p><p><span>告警阈值</span><strong>VXN {summary.alert.thresholds.vxn} · 宽度 {summary.alert.thresholds.breadth}%</strong><small>波动 {summary.alert.thresholds.volatility}% · EMA ±{summary.alert.thresholds.ema_distance}%</small></p></div>
         </section>
 
         <section className="table-panel panel">
@@ -1163,7 +1191,7 @@ export default function Home() {
             <p><strong>AI 边界</strong><span>只解释已提供的价格、风险与市场环境指标，不抓取新闻，不输出绝对交易指令。</span></p>
             <p><strong>版本</strong><span>方法 {summary.methodology.version} · 长期模型 {summary.methodology.trend_model_version}；口径变化随代码提交保留，可由数据指纹复核。</span></p>
             <p><strong>无前视验证</strong><span>月度扩展趋势及状态策略只使用当时可得数据；全历史拟合仅描述当前结构。</span></p>
-            <p><strong>已知边界</strong><span>历史成分股不回填；前十大贡献为当前市值代理；Yahoo 最新行待 FRED 权威校准。</span></p>
+            <p><strong>已知边界</strong><span>只按历史当日成分名单补算宽度；前十大贡献为当前市值代理；Yahoo 最新行待 FRED 权威校准。</span></p>
           </div>
         </section>
       </div>

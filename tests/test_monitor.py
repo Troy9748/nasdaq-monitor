@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 
 from monitor import (
@@ -19,6 +20,8 @@ from monitor import (
     calculate_indicators,
     calculate_robust_log_trend,
     classify_signal,
+    closed_sessions,
+    download_fred_series,
     download_history,
     job,
     merge_recent_history,
@@ -82,6 +85,8 @@ class MonitorTest(unittest.TestCase):
         index = pd.bdate_range("2000-01-03", periods=5200)
         years = (index - index[0]).days / 365.25
         close = pd.Series(100 * (1.08 ** years), index=index)
+        # Avoid a quantile boundary made entirely of floating-point ties.
+        close *= 1 + 1e-5 * np.sin(np.arange(len(close)))
         close.iloc[2600:2660] *= 20
 
         trend, summary = calculate_robust_log_trend(close)
@@ -283,6 +288,34 @@ class MonitorTest(unittest.TestCase):
         self.assertIn("Yahoo/FRED 校准差异", alert["reasons"][0])
 
     @patch("monitor.download_recent_history")
+    @patch("monitor.download_fred_history")
+    @patch("monitor.load_stored_history")
+    @patch("monitor.closed_sessions")
+    def test_daily_reconciles_without_losing_history_or_provisional_tail(self, sessions, stored, fred, recent):
+        days = sessions.return_value = pd.to_datetime(["2026-07-01", "2026-07-02", "2026-07-06"])
+        stored.return_value = pd.DataFrame({
+            "Close": [100., 102., 103.], "Source": ["FRED", "Yahoo", "Yahoo"],
+            "Is_Provisional": [False, True, True],
+        }, index=days)
+        fred.return_value = pd.DataFrame({"Close": [101., 999.], "Source": "FRED", "Is_Provisional": False},
+                                         index=pd.to_datetime(["2026-07-02", "2026-07-03"]))
+        recent.return_value = pd.DataFrame({"Close": [888.]}, index=days[1:2])
+        result = download_history()
+        self.assertEqual(result.Close.tolist(), [100., 101., 103.])
+        self.assertEqual(result.Is_Provisional.tolist(), [False, False, True])
+        audit = result.attrs["calibration_audit"]
+        self.assertEqual((audit["corrected_rows"], audit["pending_rows"], audit["missing_rows"]), (1, 1, 0))
+
+    @patch("monitor.fetch_bytes", side_effect=[RuntimeError("timeout"), b"#2026-07-02| 101.45\n#2026-07-03| .\n"])
+    def test_csv_failure_uses_same_fred_series(self, fetch):
+        self.assertEqual(download_fred_series("NASDAQ100").to_dict(), {pd.Timestamp("2026-07-02"): 101.45})
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_early_close_then_holiday(self):
+        for instant, expected in [("2026-12-24 12:59", "2026-12-23"), ("2026-12-25 17:00", "2026-12-24")]:
+            self.assertEqual(closed_sessions(pd.Timestamp(instant, tz=NEW_YORK))[-1], pd.Timestamp(expected))
+
+    @patch("monitor.download_recent_history")
     @patch("monitor.load_stored_history")
     @patch("monitor.download_fred_history", side_effect=TimeoutError("FRED timeout"))
     def test_fred_timeout_uses_stored_history(self, _fred, stored, recent):
@@ -297,29 +330,13 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(result.iloc[-1]["Source"], "Yahoo")
         self.assertTrue(result.iloc[-1]["Is_Provisional"])
 
-    @patch("monitor.send_email")
-    @patch("monitor.download_history")
-    @patch("monitor.previous_market_date")
-    def test_no_new_market_day_does_not_email(self, previous, download, send_email):
-        end = pd.Timestamp.now(tz=NEW_YORK).tz_localize(None).normalize()
-        index = pd.bdate_range(end=end, periods=300)
-        download.return_value = pd.DataFrame(
-            {"Close": range(1000, 1300), "Source": "FRED", "Is_Provisional": False},
-            index=index,
-        )
-        previous.return_value = index[-1].date()
-
-        self.assertFalse(job())
-        send_email.assert_not_called()
-
     @patch("monitor.download_history")
     @patch("monitor.previous_market_date")
     @patch("monitor.last_scheduled_email_date")
     def test_scheduled_run_fails_when_cached_market_date_is_severely_stale(
         self, last_email, previous, download
     ):
-        end = (pd.Timestamp.now(tz=NEW_YORK) - pd.Timedelta(days=6)).tz_localize(None).normalize()
-        index = pd.bdate_range(end=end, periods=300)
+        index = closed_sessions()[-301:-1]
         download.return_value = pd.DataFrame(
             {"Close": range(1000, 1300), "Source": "FRED", "Is_Provisional": False},
             index=index,
@@ -340,8 +357,7 @@ class MonitorTest(unittest.TestCase):
     def test_force_email_sends_once(
         self, previous, download, _context, _analysis, _export, send_email, _health
     ):
-        end = pd.Timestamp.now(tz=NEW_YORK).tz_localize(None).normalize()
-        index = pd.bdate_range(end=end, periods=300)
+        index = closed_sessions()[-300:]
         download.return_value = pd.DataFrame(
             {"Close": range(1000, 1300), "Source": "FRED", "Is_Provisional": False},
             index=index,
@@ -364,8 +380,7 @@ class MonitorTest(unittest.TestCase):
         self, _last_email, previous, download, _context, _analysis, _export,
         send_email, _health, record_email
     ):
-        end = pd.Timestamp.now(tz=NEW_YORK).tz_localize(None).normalize()
-        index = pd.bdate_range(end=end, periods=300)
+        index = closed_sessions()[-300:]
         download.return_value = pd.DataFrame(
             {"Close": range(1000, 1300), "Source": "FRED", "Is_Provisional": False},
             index=index,
@@ -375,6 +390,12 @@ class MonitorTest(unittest.TestCase):
         self.assertTrue(job(scheduled_email=True))
         send_email.assert_called_once()
         record_email.assert_called_once_with(index[-1].date().isoformat())
+        _last_email.return_value = index[-1].date().isoformat()
+        self.assertTrue(job(scheduled_email=True))
+        self.assertTrue(job())
+        self.assertEqual(_export.call_count, 3)
+        send_email.assert_called_once()
+        record_email.assert_called_once()
 
 
 if __name__ == "__main__":

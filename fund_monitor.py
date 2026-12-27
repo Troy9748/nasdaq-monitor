@@ -13,12 +13,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import yfinance as yf
 
 START_DATE = "2015-01-01"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -54,21 +54,21 @@ YAHOO_TICKER_OVERRIDES = {
 SKIP_LIVE_STOCK_HISTORY = {"106.BRK_B", "000660", "005930"}
 
 
-def request_bytes(url: str, timeout: int = 30) -> bytes:
+def request_bytes(url: str, timeout: int = 8, *, attempts: int = 1) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://fund.eastmoney.com/"})
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             time.sleep(0.12)
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.read()
         except (OSError, urllib.error.HTTPError):
-            if attempt == 2:
+            if attempt == attempts - 1:
                 raise
             time.sleep(0.8 * (attempt + 1))
     raise RuntimeError("unreachable")
 
 
-def request_json(url: str, timeout: int = 30) -> dict:
+def request_json(url: str, timeout: int = 8) -> dict:
     return json.loads(request_bytes(url, timeout).decode("utf-8-sig"))
 
 
@@ -117,13 +117,30 @@ def max_drawdown(series: list[dict]):
     return optional_number(((values / values.cummax()) - 1).min() * 100, 2)
 
 
+def merge_history(cached: list[dict], rows: list[dict]) -> list[dict]:
+    # Recompute returns and averages across both the cached prefix and any backfilled dates.
+    today = datetime.now(SHANGHAI).date().isoformat()
+    merged = {row["date"]: row for row in cached}
+    valid = False
+    for row in rows:
+        day = datetime.fromisoformat(row["date"]).date().isoformat()
+        if day <= today and (optional_number(row["value"]) or 0) > 0:
+            merged[day] = {**row, "date": day}
+            valid = True
+    if not valid:
+        raise ValueError("没有有效的历史数据")
+    return enrich_series([merged[day] for day in sorted(merged)])
+
+
 def parse_fund(code: str) -> dict:
-    source = request_bytes(f"https://fund.eastmoney.com/pingzhongdata/{code}.js?v={int(time.time())}").decode("utf-8-sig")
+    source = request_bytes(f"https://fund.eastmoney.com/pingzhongdata/{code}.js?v={int(time.time())}", timeout=12, attempts=2).decode("utf-8-sig")
+    if js_value(source, "fS_code") not in {None, code}:
+        raise ValueError("基金代码与请求不一致")
     raw = js_value(source, "Data_netWorthTrend") or []
-    series = enrich_series([
+    series = [
         {"date": datetime.fromtimestamp(item["x"] / 1000, SHANGHAI).date().isoformat(), "value": item["y"]}
         for item in raw if item.get("y") is not None
-    ])
+    ]
     allocation = js_value(source, "Data_assetAllocation") or {}
     latest_allocation = {}
     categories = allocation.get("categories") or []
@@ -145,10 +162,13 @@ def plain_text(value: str) -> str:
 
 
 def parse_holdings(code: str) -> tuple[str | None, list[dict]]:
-    year = datetime.now(SHANGHAI).year
-    url = f"https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code={code}&topline=10&year={year}&month=3,6,9,12"
+    url = f"https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code={code}&topline=10&month=3,6,9,12"
     source = request_bytes(url).decode("utf-8-sig")
-    date_match = re.search(r"截止至：.*?([12]\d{3}-\d{2}-\d{2})", source)
+    # The annual response contains multiple tables. Only rank holdings from the latest report.
+    reports = re.split(r"截止至：.*?([12]\d{3}-\d{2}-\d{2})", source)
+    if len(reports) < 3:
+        return None, []
+    report_date, source = max(zip(reports[1::2], reports[2::2]))
     holdings = []
     for row in re.findall(r"<tr>(.*?)</tr>", source, re.S):
         cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
@@ -157,17 +177,18 @@ def parse_holdings(code: str) -> tuple[str | None, list[dict]]:
         code_text, name = plain_text(cells[1]), plain_text(cells[2])
         weight_match = re.search(r"(-?[\d.]+)%", plain_text(cells[6]))
         market_match = re.search(r"unify/r/([^'\"?]+)", cells[1])
-        if not code_text or not weight_match:
+        stock_id = market_match.group(1) if market_match else code_text
+        if not code_text or not weight_match or not re.fullmatch(r"[A-Za-z0-9._-]+", stock_id):
             continue
         holdings.append({
-            "stock_id": market_match.group(1) if market_match else code_text,
+            "stock_id": stock_id,
             "code": code_text,
             "name": name,
             "weight_pct": optional_number(weight_match.group(1), 2),
             "shares_10k": optional_number(plain_text(cells[7]).replace(",", ""), 2) if len(cells) > 7 else None,
             "market_value_10k": optional_number(plain_text(cells[8]).replace(",", ""), 2) if len(cells) > 8 else None,
         })
-    return date_match.group(1) if date_match else None, sorted(holdings, key=lambda item: item["weight_pct"] or 0, reverse=True)[:10]
+    return report_date, sorted(holdings, key=lambda item: item["weight_pct"] or 0, reverse=True)[:10]
 
 
 def a_share_stock(stock_id: str) -> bool:
@@ -191,36 +212,36 @@ def eastmoney_stock_series(stock_id: str) -> list[dict]:
     payload = request_json(f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,640,qfq")
     data = (payload.get("data") or {}).get(symbol) or {}
     klines = data.get("qfqday") or data.get("day") or []
-    return enrich_series([
+    return [
         {"date": parts[0], "open": float(parts[1]), "value": float(parts[2]), "high": float(parts[3]), "low": float(parts[4]), "volume": float(parts[5])}
         for parts in klines
-    ])
+    ]
 
 
 def yahoo_stock_series(stock_id: str, code: str) -> list[dict]:
-    ticker = yahoo_ticker(stock_id, code)
-    time.sleep(0.8)
-    frame = yf.download(ticker, start=START_DATE, auto_adjust=False, progress=False, timeout=30)
-    if frame.empty:
-        return []
-    if isinstance(frame.columns, pd.MultiIndex):
-        frame.columns = frame.columns.get_level_values(0)
-    return enrich_series([
-        {"date": index.date().isoformat(), "open": row.get("Open"), "value": row.get("Close"), "high": row.get("High"), "low": row.get("Low"), "volume": row.get("Volume")}
-        for index, row in frame.dropna(subset=["Close"]).iterrows()
-    ])
+    ticker = urllib.parse.quote(yahoo_ticker(stock_id, code), safe="")
+    start = int(pd.Timestamp(START_DATE, tz="UTC").timestamp())
+    payload = request_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?period1={start}&period2={int(time.time())}&interval=1d")
+    result = payload["chart"]["result"][0]
+    quote = result["indicators"]["quote"][0]
+    zone = ZoneInfo(result["meta"]["exchangeTimezoneName"])
+    return [
+        {"date": datetime.fromtimestamp(ts, zone).date().isoformat(), "value": quote["close"][i],
+         **{field: quote[field][i] for field in ("open", "high", "low", "volume")}}
+        for i, ts in enumerate(result["timestamp"]) if quote["close"][i] is not None
+    ]
 
 
 def nasdaq_stock_series(code: str) -> list[dict]:
     params = urllib.parse.urlencode({"assetclass": "stocks", "fromdate": START_DATE, "todate": datetime.now(SHANGHAI).date().isoformat(), "limit": 5000})
-    payload = request_json(f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(code.replace('_', '-'))}/historical?{params}", timeout=45)
+    payload = request_json(f"https://api.nasdaq.com/api/quote/{urllib.parse.quote(code.replace('_', '-'))}/historical?{params}")
     rows = ((((payload.get("data") or {}).get("tradesTable") or {}).get("rows")) or [])
     def number(value):
         return float(str(value).replace("$", "").replace(",", ""))
-    return enrich_series(list(reversed([
+    return [
         {"date": datetime.strptime(row["date"], "%m/%d/%Y").date().isoformat(), "open": number(row["open"]), "value": number(row["close"]), "high": number(row["high"]), "low": number(row["low"]), "volume": number(row["volume"])}
         for row in rows if all(row.get(key) not in {None, "N/A"} for key in ("open", "close", "high", "low", "volume"))
-    ])))
+    ]
 
 
 def hong_kong_stock_series(code: str) -> list[dict]:
@@ -228,7 +249,7 @@ def hong_kong_stock_series(code: str) -> list[dict]:
     payload = request_json(f"https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get?param={symbol},day,,,640,qfq")
     data = (payload.get("data") or {}).get(symbol) or {}
     rows = data.get("qfqday") or data.get("day") or []
-    return enrich_series([{"date": row[0], "open": float(row[1]), "value": float(row[2]), "high": float(row[3]), "low": float(row[4]), "volume": float(row[5])} for row in rows])
+    return [{"date": row[0], "open": float(row[1]), "value": float(row[2]), "high": float(row[3]), "low": float(row[4]), "volume": float(row[5])} for row in rows]
 
 
 def announcements(code: str, stock_id: str) -> list[dict]:
@@ -293,25 +314,10 @@ def deepseek_json(system: str, user: dict) -> dict:
         raise RuntimeError("missing DeepSeek API key")
     base = (os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com").rstrip("/")
     payload = {"model": os.getenv("DEEPSEEK_MODEL") or "deepseek-v4-flash", "messages": [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(user, ensure_ascii=False)}], "response_format": {"type": "json_object"}, "thinking": {"type": "enabled"}, "reasoning_effort": "high", "max_tokens": 6000, "stream": False}
-    body = json.dumps(payload).encode()
-    attempts = 1
-    for attempt in range(attempts):
-        try:
-            request = urllib.request.Request(f"{base}/chat/completions", data=body, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(request, timeout=DEEPSEEK_TIMEOUT_SECONDS) as response:
-                result = json.load(response)
-            content = result["choices"][0]["message"].get("content") or ""
-            return parse_json_object(content)
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode(errors="replace")[:1000]
-            if attempt == attempts - 1:
-                raise RuntimeError(f"DeepSeek HTTP {error.code}: {detail}") from error
-            time.sleep(3)
-        except Exception:
-            if attempt == attempts - 1:
-                raise
-            time.sleep(3)
-    raise RuntimeError("DeepSeek returned no result")
+    request = urllib.request.Request(f"{base}/chat/completions", data=json.dumps(payload).encode(), headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, timeout=DEEPSEEK_TIMEOUT_SECONDS) as response:
+        result = json.load(response)
+    return parse_json_object(result["choices"][0]["message"].get("content") or "")
 
 
 def parse_json_object(content: str) -> dict:
@@ -335,7 +341,7 @@ def keyed_analysis_items(result, key_field: str):
 
 def normalize_sections(value, keys: tuple[str, ...]) -> dict:
     if isinstance(value, dict):
-        return value
+        return {key: value[key] for key in keys if isinstance(value.get(key), str)}
     if not isinstance(value, list):
         return {}
     output = {}
@@ -344,21 +350,21 @@ def normalize_sections(value, keys: tuple[str, ...]) -> dict:
             output[key] = item
         elif isinstance(item, dict):
             output[key] = item.get(key) or item.get("content") or item.get("text") or next((v for v in item.values() if isinstance(v, str)), None)
-    return {key: value for key, value in output.items() if value}
+    return {key: text for key, text in output.items() if isinstance(text, str) and text}
 
 
 def analyze_funds(funds: list[dict]) -> dict[str, dict]:
     fallback = {fund["code"]: deterministic_fund_analysis(fund) for fund in funds}
     for start in range(0, len(funds), DEEPSEEK_FUND_BATCH_SIZE):
         batch = funds[start:start + DEEPSEEK_FUND_BATCH_SIZE]
-        compact = {fund["code"]: {"name": fund["name"], "sector": SECTOR_NAMES[fund["sector_code"]], "summary": fund["summary"], "holdings": fund["holdings"]} for fund in batch}
+        compact = {fund["code"]: {"name": fund["name"], "sector": SECTOR_NAMES[fund["sector_code"]], "summary": fund["summary"], "holdings_report_date": fund["holdings_report_date"], "holdings": fund["holdings"]} for fund in batch}
         try:
             result = deepseek_json("你是基金研究助手。仅依据输入数据，只返回JSON对象，键为基金代码；每项含sections，固定包含performance、relative、holdings、risks、watch五个简短中文字符串。不得把定期报告持仓称为实时持仓，不给绝对买卖指令，不虚构新闻。", compact)
             for code, item in keyed_analysis_items(result, "code"):
                 if not isinstance(item, dict):
                     continue
                 sections = normalize_sections(item.get("sections"), ("performance", "relative", "holdings", "risks", "watch"))
-                if code in fallback and all(sections.get(key) for key in ("performance", "relative", "holdings", "risks", "watch")):
+                if code in compact and all(sections.get(key) for key in ("performance", "relative", "holdings", "risks", "watch")):
                     fallback[code] = {"sections": sections, "evidence": [], "source": "DeepSeek", "error": None}
         except Exception as error:
             for fund in batch:
@@ -367,12 +373,14 @@ def analyze_funds(funds: list[dict]) -> dict[str, dict]:
     return fallback
 
 
-def analyze_stocks(stocks: list[dict]) -> dict[str, dict]:
+def analyze_stocks(stocks: list[dict], *, deadline: float = math.inf) -> dict[str, dict]:
     output = {stock["stock_id"]: deterministic_stock_analysis(stock) for stock in stocks}
     if not DEEPSEEK_STOCK_ANALYSIS:
         return output
     system = "你是上市公司事件研究助手。仅依据输入中的行情、公告新闻标题和财务数据总结。只返回JSON对象，键为stock_id；每项含sections(event、financial、reaction、risks、watch)及source_indices。不得虚构事实或来源，不给绝对买卖指令。"
     for start in range(0, len(stocks), DEEPSEEK_STOCK_BATCH_SIZE):
+        if time.monotonic() >= deadline:
+            break
         batch = stocks[start:start + DEEPSEEK_STOCK_BATCH_SIZE]
         compact = {stock["stock_id"]: {"name": stock["name"], "summary": stock["summary"], "financial": stock["financial"], "news": stock["news"]} for stock in batch}
         try:
@@ -381,7 +389,7 @@ def analyze_stocks(stocks: list[dict]) -> dict[str, dict]:
                 if not isinstance(item, dict):
                     continue
                 sections = normalize_sections(item.get("sections"), ("event", "financial", "reaction", "risks", "watch"))
-                if stock_id in output and all(sections.get(key) for key in ("event", "financial", "reaction", "risks", "watch")):
+                if stock_id in compact and all(sections.get(key) for key in ("event", "financial", "reaction", "risks", "watch")):
                     valid = [index for index in item.get("source_indices") or [] if isinstance(index, int) and 0 <= index < len(compact[stock_id]["news"])]
                     output[stock_id] = {"sections": sections, "source_indices": valid[:5], "source": "DeepSeek", "error": None}
         except Exception as error:
@@ -401,91 +409,106 @@ def supported_stock_history_market(stock_id: str) -> bool:
     return stock_id in YAHOO_TICKER_OVERRIDES or market in {"0", "1", "105", "106", "107", "116", "128"}
 
 
-def build_stock(holding: dict) -> dict:
-    cached = load_cached_stock(holding["stock_id"])
+def build_stock(holding: dict, deadline: float) -> dict:
+    stock_id = holding["stock_id"]
+    cached = load_cached_stock(stock_id) or {}
     today = datetime.now(SHANGHAI).date().isoformat()
-    if cached and cached.get("generated_date") == today and cached.get("series"):
-        series = cached["series"]
-    elif holding["stock_id"] in SKIP_LIVE_STOCK_HISTORY:
-        # ponytail: these tickers are low-signal for the China fund drilldown and yfinance often rate-limits them; add a stable vendor before enabling live refresh.
-        series = (cached or {}).get("series", [])
-    elif not supported_stock_history_market(holding["stock_id"]):
-        # ponytail: cache-only for foreign markets without an exchange-aware fetcher; add one before refreshing them live.
-        if cached:
-            print(f"⚠️ {holding['name']} 使用缓存行情：unsupported stock market")
-            series = cached["series"]
-        else:
-            print(f"⚠️ {holding['name']} 行情不可用：unsupported stock market")
-            series = []
-    else:
+    series = cached.get("series", [])
+    news, financial = cached.get("news", []), cached.get("financial")
+    if time.monotonic() < deadline and stock_id not in SKIP_LIVE_STOCK_HISTORY and supported_stock_history_market(stock_id):
         try:
-            market = holding["stock_id"].split(".", 1)[0]
-            if a_share_stock(holding["stock_id"]):
-                series = eastmoney_stock_series(holding["stock_id"])
+            market = stock_id.split(".", 1)[0]
+            if a_share_stock(stock_id):
+                rows = eastmoney_stock_series(stock_id)
             elif market == "105":
-                series = nasdaq_stock_series(holding["code"])
+                try:
+                    rows = nasdaq_stock_series(holding["code"])
+                except (OSError, ValueError, KeyError):
+                    rows = []
+                if not rows:
+                    rows = yahoo_stock_series(stock_id, holding["code"])
             elif market in {"116", "128"}:
-                series = hong_kong_stock_series(holding["code"])
+                rows = hong_kong_stock_series(holding["code"])
             else:
-                series = yahoo_stock_series(holding["stock_id"], holding["code"])
-            if not series:
-                raise RuntimeError("empty stock history")
+                rows = yahoo_stock_series(stock_id, holding["code"])
+            if market in {"105", "106", "107"}:
+                # The evening NAV runs can coincide with US trading hours.
+                now = datetime.now(ZoneInfo("America/New_York"))
+                if now.hour < 16:
+                    rows = [row for row in rows if row["date"] < now.date().isoformat()]
+            series = merge_history(series, rows)
         except Exception as error:
-            if not cached:
-                print(f"⚠️ {holding['name']} 行情不可用：{error}")
-                series = []
-            else:
-                print(f"⚠️ {holding['name']} 使用缓存行情：{error}")
-                series = cached["series"]
-    if cached and cached.get("generated_date") == today:
-        news, financial = cached.get("news", []), cached.get("financial")
-    else:
+            print(f"⚠️ {stock_id} 行情未更新，保留已有数据：{error}")
+    if time.monotonic() < deadline and cached.get("generated_date") != today:
         try:
-            news = announcements(holding["code"], holding["stock_id"])
+            news = announcements(holding["code"], stock_id) or news
         except Exception:
-            news = (cached or {}).get("news", [])
+            pass
         try:
-            financial = financial_snapshot(holding["code"], holding["stock_id"])
+            financial = financial_snapshot(holding["code"], stock_id) or financial
         except Exception:
-            financial = (cached or {}).get("financial")
+            pass
     return {"stock_id": holding["stock_id"], "code": holding["code"], "name": holding["name"], "generated_date": today, "summary": stock_summary(series), "financial": financial, "news": news, "series": series}
 
 
+def build_fund(code: str) -> dict:
+    path = FUND_DIR / f"{code}.json"
+    cached = json.loads(path.read_text()) if path.exists() else {}
+    try:
+        fund = parse_fund(code)
+        rows = fund["series"]
+        fund["series"] = merge_history(cached.get("series", []), rows)
+        if (fund["asset_allocation"].get("report_date") or "") < (cached.get("asset_allocation", {}).get("report_date") or ""):
+            fund["asset_allocation"] = cached["asset_allocation"]
+        latest = fund["series"][-1]["date"]
+        fund["nav_source"] = "eastmoney" if any(
+            row["date"] == latest and (optional_number(row["value"]) or 0) > 0 for row in rows
+        ) else "cached"
+    except Exception as error:
+        if not cached.get("series"):
+            raise
+        print(f"::warning::基金 {code} 净值使用缓存：{error}")
+        fund = {**cached, "nav_source": "cached"}
+    report_date, holdings = cached.get("holdings_report_date"), cached.get("holdings", [])
+    try:
+        new_date, new_holdings = parse_holdings(code)
+        if new_holdings and new_date and new_date >= max(report_date or "", fund["asset_allocation"].get("report_date") or ""):
+            report_date, holdings = new_date, new_holdings
+    except Exception as error:
+        print(f"⚠️ {code} 持仓未更新，保留已有数据：{error}")
+    fund["sector_code"] = FUND_SECTORS[code]
+    fund["sector_name"] = SECTOR_NAMES[fund["sector_code"]]
+    fund["holdings_report_date"] = report_date
+    fund["holdings"] = holdings
+    series = fund["series"]
+    fund["summary"] = {"latest_date": series[-1]["date"], "nav": series[-1]["value"], "daily_return_pct": series[-1].get("daily_return_pct"), "return_20d_pct": period_return(series, 20), "return_60d_pct": period_return(series, 60), "return_1y_pct": period_return(series, 252), "max_drawdown_pct": max_drawdown(series)}
+    print(f"{code} 净值截至 {series[-1]['date']} · 持仓 {report_date or '暂无'}")
+    return fund
+
+
 def job() -> None:
+    started = time.monotonic()
     FUND_DIR.mkdir(parents=True, exist_ok=True)
     STOCK_DIR.mkdir(parents=True, exist_ok=True)
-    funds = []
-    holdings_by_stock = {}
-    for code, sector_code in FUND_SECTORS.items():
-        path = FUND_DIR / f"{code}.json"
-        try:
-            fund = parse_fund(code)
-            report_date, holdings = parse_holdings(code)
-            if not holdings and path.exists():
-                cached = json.loads(path.read_text())
-                report_date, holdings = cached.get("holdings_report_date"), cached.get("holdings", [])
-        except Exception as error:
-            if not path.exists():
-                raise
-            print(f"⚠️ 基金 {code} 使用缓存：{error}")
-            cached = json.loads(path.read_text())
-            fund, report_date, holdings = cached, cached.get("holdings_report_date"), cached.get("holdings", [])
-        fund["sector_code"] = sector_code
-        fund["sector_name"] = SECTOR_NAMES[sector_code]
-        fund["holdings_report_date"] = report_date
-        fund["holdings"] = holdings
-        fund["summary"] = {"latest_date": fund["series"][-1]["date"], "nav": fund["series"][-1]["value"], "daily_return_pct": fund["series"][-1].get("daily_return_pct"), "return_20d_pct": period_return(fund["series"], 20), "return_60d_pct": period_return(fund["series"], 60), "return_1y_pct": period_return(fund["series"], 252), "max_drawdown_pct": max_drawdown(fund["series"])}
-        funds.append(fund)
-        for holding in holdings:
-            holdings_by_stock.setdefault(holding["stock_id"], holding)
-        print(f"✅ {code} {fund['name']} · {report_date or '无持仓日期'}")
-    stocks = [build_stock(holding) for holding in holdings_by_stock.values()]
-    stock_analyses = analyze_stocks(stocks)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        funds = list(pool.map(build_fund, FUND_SECTORS))
+    if all(fund["nav_source"] == "cached" for fund in funds):
+        raise RuntimeError("所有基金净值均下载失败，保留上次发布版本")
+    if max(fund["summary"]["latest_date"] for fund in funds) < (datetime.now(SHANGHAI).date() - timedelta(days=14)).isoformat():
+        raise RuntimeError("全部基金净值已超过两周未更新")
+    fund_analyses = analyze_funds(funds)
+    holdings_by_stock = {item["stock_id"]: item for fund in funds for item in fund["holdings"]}
+    # ponytail: 股票为补充数据。超出十分钟后只读缓存，给分析和 git 提交留足时间。
+    deadline = min(started + 20 * 60, time.monotonic() + 10 * 60)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        stocks = list(pool.map(lambda item: build_stock(item, deadline), holdings_by_stock.values()))
+    if time.monotonic() >= deadline:
+        print("::warning::个股刷新达到时间上限，剩余个股使用缓存")
+    stock_analyses = analyze_stocks(stocks, deadline=started + 25 * 60)
     for stock in stocks:
         stock["analysis"] = stock_analyses[stock["stock_id"]]
         path = STOCK_DIR / f"{stock['stock_id'].replace('.', '_')}.json"
         path.write_text(json.dumps(stock, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
-    fund_analyses = analyze_funds(funds)
     stock_paths = {stock["stock_id"]: f"/data/stocks/{stock['stock_id'].replace('.', '_')}.json" for stock in stocks}
     catalog = []
     for fund in funds:
@@ -493,7 +516,7 @@ def job() -> None:
         for holding in fund["holdings"]:
             holding["stock_path"] = stock_paths.get(holding["stock_id"])
         (FUND_DIR / f"{fund['code']}.json").write_text(json.dumps(fund, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
-        catalog.append({key: fund[key] for key in ("code", "name", "sector_code", "sector_name", "summary", "holdings_report_date", "asset_allocation", "analysis") } | {"path": f"/data/funds/{fund['code']}.json", "series": fund["series"][-252:]})
+        catalog.append({key: fund[key] for key in ("code", "name", "sector_code", "sector_name", "summary", "nav_source", "holdings_report_date", "asset_allocation", "analysis") } | {"path": f"/data/funds/{fund['code']}.json", "series": fund["series"][-252:]})
     CATALOG_PATH.write_text(json.dumps({"generated_at": datetime.now(ZoneInfo("UTC")).isoformat(), "funds": catalog}, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
     print(f"✅ 基金监控完成：{len(funds)} 只基金，{len(stocks)} 只唯一重仓股")
 
