@@ -1,7 +1,7 @@
 {
   "data": {
     "status": "正常",
-    "market_date": "2026-12-24"
+    "market_date": "2026-12-28"
   },
   "ai": {
     "status": "正常",
@@ -10,19 +10,19 @@
     "error": null
   },
   "calibration": {
-    "checked_at": "2026-12-28T01:56:24.080819+00:00",
+    "checked_at": "2026-12-29T04:36:05.571774+00:00",
     "corrected_rows": 0,
-    "pending_rows": 0,
+    "pending_rows": 1,
     "max_abs_diff_pct": null,
     "max_diff_date": null,
-    "status": "已校准",
+    "status": "等待更新",
     "fred_through": "2026-12-24",
     "supplemental_rows": 1,
     "missing_rows": 0
   },
   "email": {
     "status": "已发送",
-    "market_date": "2026-12-24"
+    "market_date": "2026-12-28"
   },
-  "checked_at": "2026-12-28T01:57:07.222249+00:00"
+  "checked_at": "2026-12-29T04:36:41.344007+00:00"
 }
