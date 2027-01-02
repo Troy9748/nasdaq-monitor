@@ -10,11 +10,11 @@
     "error": null
   },
   "calibration": {
-    "checked_at": "2027-01-01T12:56:27.277337+00:00",
-    "corrected_rows": 1,
+    "checked_at": "2027-01-02T03:14:24.340970+00:00",
+    "corrected_rows": 0,
     "pending_rows": 0,
-    "max_abs_diff_pct": 0.0,
-    "max_diff_date": "2026-12-31",
+    "max_abs_diff_pct": null,
+    "max_diff_date": null,
     "status": "已校准",
     "fred_through": "2026-12-31",
     "supplemental_rows": 1,
@@ -24,5 +24,5 @@
     "status": "已发送",
     "market_date": "2026-12-31"
   },
-  "checked_at": "2027-01-01T12:56:53.064418+00:00"
+  "checked_at": "2027-01-02T03:14:54.575173+00:00"
 }
